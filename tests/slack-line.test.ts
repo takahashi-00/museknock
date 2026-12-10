@@ -191,6 +191,25 @@ test('LINE group messages need a listed group and a listed sender', async (t) =>
   assert.equal(JSON.parse(rows[0].text).capture, true)
 })
 
+test('Proactive LINE sends refuse while the destination toggle is off', async (t) => {
+  const worker = await startConfiguredWorker(undefined, {
+    ...secrets,
+    LINE_ALLOWED_GROUP_IDS: 'G1',
+  })
+  t.after(() => worker.close())
+  const admin = await connect(new URL('/mcp', worker.url), 'MCP_ADMIN_TOKEN-test')
+  t.after(() => admin.close())
+  const refused = await admin.callTool({
+    name: 'send_line_message',
+    arguments: {
+      sendId: '123e4567-e89b-42d3-a456-426614174000',
+      destination: 'group',
+      text: 'Hello',
+    },
+  })
+  assert.equal(refused.isError, true)
+})
+
 test('Slack queues UTF-8 previews with channel and message timestamps for long posts and edits', async (t) => {
   const worker = await startConfiguredWorker(undefined, secrets)
   t.after(() => worker.close())

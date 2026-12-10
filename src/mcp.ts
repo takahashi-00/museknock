@@ -20,6 +20,7 @@ type DeliveryControls = Pick<
   | 'createSettingsLink'
   | 'sendTestNotification'
   | 'replyToLine'
+  | 'sendLineMessage'
 >
 
 const readOnly = { readOnlyHint: true, openWorldHint: false }
@@ -220,6 +221,52 @@ export async function handleMcp(
             'Test notification rate limit reached. Retry in 60 seconds with the same request ID.',
           )
         return result(receipt)
+      },
+    )
+
+    server.registerTool(
+      'send_line_message',
+      {
+        description:
+          'Send a proactive LINE message to a pre-configured destination: the allowlisted family group or the owner (1:1). Each destination is enabled separately in the Worker secrets (LINE_PROACTIVE_GROUP / LINE_PROACTIVE_USER); a disabled destination refuses. The destination ID comes from the Worker allowlists, never from the caller. Sends share the 180/month LINE push cap with replies. Generate a UUID sendId for each new message and reuse it when retrying that message.',
+        inputSchema: {
+          sendId: z
+            .uuid()
+            .describe('UUID for this message; reuse the same ID when retrying the same message.'),
+          destination: z
+            .enum(['group', 'user'])
+            .describe("'group' for the family group, 'user' for the owner 1:1."),
+          text: z.string().min(1).max(5000).describe('Message text to send.'),
+        },
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
+      },
+      async ({ sendId, destination, text }) => {
+        const outcome = await inbox.sendLineMessage(sendId, destination, text)
+        switch (outcome.state) {
+          case 'sent':
+            return result(outcome)
+          case 'already_sent':
+            return failure('This send ID was already delivered.')
+          case 'in_progress':
+            return failure('This message is already being sent. Retry shortly.')
+          case 'limit_reached':
+            return failure(`Monthly LINE push limit reached (${outcome.count} sent this month).`)
+          case 'unconfigured':
+            return failure('Set LINE_CHANNEL_ACCESS_TOKEN in the Worker secrets first.')
+          case 'disabled':
+            return failure('Proactive sends to this destination are disabled in the Worker secrets.')
+          case 'no_destination':
+            return failure('No destination is configured in the Worker allowlists for this send.')
+          case 'send_failed':
+            return failure(
+              `LINE did not accept the message (${outcome.outcome}). Retry with the same send ID.`,
+            )
+        }
       },
     )
 

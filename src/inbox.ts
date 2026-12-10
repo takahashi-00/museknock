@@ -16,6 +16,10 @@ export type MuseBindings = MuseDeviceBindings & {
   CIRCUIT_BREAKER?: string
   CREDENTIAL_ENCRYPTION_KEY?: string
   LINE_CHANNEL_ACCESS_TOKEN?: string
+  LINE_ALLOWED_USER_IDS?: string
+  LINE_ALLOWED_GROUP_IDS?: string
+  LINE_PROACTIVE_GROUP?: string
+  LINE_PROACTIVE_USER?: string
   DISCORD_CHANNEL_ID?: string
   DISCORD_BOT_TOKEN?: string
   BLUESKY_DID?: string
@@ -615,6 +619,58 @@ export class Inbox extends DurableObject<MuseBindings> {
     }
     const monthCount = this.queue.completeLineReply(requestId, month, latencyMs)
     return { state: 'replied', id: requestId, latencyMs, monthCount } as const
+  }
+
+  async sendLineMessage(sendId: string, destination: 'group' | 'user', text: string) {
+    const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
+    if (!token) return { state: 'unconfigured' } as const
+    // Proactive sends are opt-in per destination and fail closed: the toggle
+    // secret must be exactly '1', and the destination ID comes only from the
+    // configured allowlists, never from the caller.
+    const toggle =
+      destination === 'group' ? this.env.LINE_PROACTIVE_GROUP : this.env.LINE_PROACTIVE_USER
+    if (toggle !== '1') return { state: 'disabled' } as const
+    const list =
+      destination === 'group' ? this.env.LINE_ALLOWED_GROUP_IDS : this.env.LINE_ALLOWED_USER_IDS
+    const to = (list ?? '')
+      .split(',')
+      .map((id) => id.trim())
+      .filter(Boolean)[0]
+    if (!to) return { state: 'no_destination' } as const
+    const id = sendId.toLowerCase()
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit',
+    }).formatToParts(new Date())
+    const month = `${parts.find((part) => part.type === 'year')!.value}-${parts.find((part) => part.type === 'month')!.value}`
+    const claim = this.queue.claimLineSend(id, to, month, linePushMonthlyLimit)
+    if (claim.state !== 'claimed') return claim
+    const startedAt = Date.now()
+    let response: Response
+    try {
+      response = await fetch('https://api.line.me/v2/bot/message/push', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          'X-Line-Retry-Key': id,
+        },
+        body: JSON.stringify({
+          to: claim.destination,
+          messages: [{ type: 'text', text }],
+        }),
+      })
+    } catch {
+      this.queue.failLineReply(id, 'network_error')
+      return { state: 'send_failed', outcome: 'network_error' } as const
+    }
+    const latencyMs = Date.now() - startedAt
+    if (!response.ok) {
+      const outcome = 'line_http_' + response.status
+      this.queue.failLineReply(id, outcome)
+      return { state: 'send_failed', outcome } as const
+    }
+    const monthCount = this.queue.completeLineReply(id, month, latencyMs)
+    return { state: 'sent', id, latencyMs, monthCount } as const
   }
 
   breakerStatus() {

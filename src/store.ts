@@ -36,6 +36,12 @@ export type LineReplyClaim =
   | { state: 'in_progress' }
   | { state: 'limit_reached'; month: string; count: number }
 
+export type LineSendClaim =
+  | { state: 'claimed'; destination: string }
+  | { state: 'already_sent' }
+  | { state: 'in_progress' }
+  | { state: 'limit_reached'; month: string; count: number }
+
 const minute = 60_000
 const ingressPerMinute = 10
 const deliveriesPerMinute = 3
@@ -497,6 +503,41 @@ export class DeliveryQueue {
       if (count >= limit) return { state: 'limit_reached', month, count } as const
       this.sql.exec("UPDATE line_requests SET state = 'sending' WHERE id = ?", id)
       return { state: 'claimed', request: { ...row, state: 'sending' } } as const
+    })
+  }
+
+  // Proactive sends share the line_requests table and the monthly push
+  // counter with replies; the send ID is the caller's idempotency key and a
+  // failed send may be retried under the same ID.
+  claimLineSend(id: string, destination: string, month: string, limit: number): LineSendClaim {
+    return this.storage.transactionSync(() => {
+      const existing = this.sql
+        .exec<LineRequest>(
+          'SELECT id, userId, receivedAt, state, repliedAt, latencyMs, outcome FROM line_requests WHERE id = ?',
+          id,
+        )
+        .toArray()[0]
+      if (existing) {
+        if (existing.state === 'replied') return { state: 'already_sent' } as const
+        if (existing.state === 'sending') return { state: 'in_progress' } as const
+        const retryCount = this.linePushCount(month)
+        if (retryCount >= limit) return { state: 'limit_reached', month, count: retryCount } as const
+        this.sql.exec(
+          "UPDATE line_requests SET state = 'sending', userId = ? WHERE id = ?",
+          destination,
+          id,
+        )
+        return { state: 'claimed', destination } as const
+      }
+      const count = this.linePushCount(month)
+      if (count >= limit) return { state: 'limit_reached', month, count } as const
+      this.sql.exec(
+        "INSERT INTO line_requests (id, userId, receivedAt, state) VALUES (?, ?, ?, 'sending')",
+        id,
+        destination,
+        Date.now(),
+      )
+      return { state: 'claimed', destination } as const
     })
   }
 
