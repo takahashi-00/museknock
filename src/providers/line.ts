@@ -44,31 +44,49 @@ export async function line(
 
   const parsed = webhook.safeParse(parseJson(body))
   if (!parsed.success) throw new HTTPException(400, { message: 'Invalid LINE event batch' })
-  // v1 allowlist: only 1:1 text messages from listed userIds reach Muse.
-  // Fail closed: with no list configured, nothing is forwarded. Everything
-  // dropped (groups, rooms, non-text, unsend, unlisted users) still gets the
-  // 200 below, so LINE never retries or disables the webhook.
+  // Allowlist: 1:1 text messages from listed userIds, and group text
+  // messages from listed groups sent by listed users. Fail closed: with no
+  // list configured, nothing is forwarded. Everything dropped (rooms,
+  // non-text, unsend, unlisted users/groups) still gets the 200 below, so
+  // LINE never retries or disables the webhook. Capture mode
+  // (LINE_CAPTURE_GROUPS=1) forwards group text from any group, marked with
+  // capture:true, purely so the group and sender IDs can be learned.
   const allowed = new Set(
     (env.LINE_ALLOWED_USER_IDS ?? '')
       .split(',')
       .map((id) => id.trim())
       .filter(Boolean),
   )
-  const forwardable = parsed.data.events.filter(
-    (event) =>
-      allowed.size > 0 &&
-      event.type === 'message' &&
-      event.message?.type === 'text' &&
-      event.source?.type === 'user' &&
-      !!event.source.userId &&
-      allowed.has(event.source.userId),
+  const allowedGroups = new Set(
+    (env.LINE_ALLOWED_GROUP_IDS ?? '')
+      .split(',')
+      .map((id) => id.trim())
+      .filter(Boolean),
   )
+  const captureGroups = (env.LINE_CAPTURE_GROUPS ?? '') === '1'
+  const forwardable = parsed.data.events.filter((event) => {
+    if (event.type !== 'message' || event.message?.type !== 'text') return false
+    if (event.source?.type === 'user') {
+      return allowed.size > 0 && !!event.source.userId && allowed.has(event.source.userId)
+    }
+    if (event.source?.type === 'group' && !!event.source.groupId) {
+      if (captureGroups) return true
+      return (
+        allowedGroups.has(event.source.groupId) &&
+        !!event.source.userId &&
+        allowed.has(event.source.userId)
+      )
+    }
+    return false
+  })
   return {
     events: forwardable.map(({ webhookEventId, ...event }) => ({
       key: webhookEventId,
       messageId: event.message?.id,
       type: event.type.toLowerCase(),
-      text: JSON.stringify(event),
+      text: JSON.stringify(
+        event.source?.type === 'group' && captureGroups ? { ...event, capture: true } : event,
+      ),
     })),
     response: new Response(null),
   }

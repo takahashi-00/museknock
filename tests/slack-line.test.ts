@@ -148,6 +148,49 @@ test('LINE retains message text and omits provider credentials and reply capabil
   }
 })
 
+test('LINE group messages need a listed group and a listed sender', async (t) => {
+  const groupEvent = (groupId: string, userId: string) =>
+    JSON.stringify({
+      events: [
+        {
+          type: 'message',
+          webhookEventId: 'G' + groupId + userId,
+          source: { type: 'group', groupId, userId },
+          message: { type: 'text', id: 'gm1', text: 'Hi' },
+        },
+      ],
+    })
+  // No group configured: dropped silently (200, nothing queued).
+  const plain = await startConfiguredWorker(undefined, secrets)
+  t.after(() => plain.close())
+  const dropped = groupEvent('G1', 'U1')
+  assert.equal((await post(plain.url, 'line', dropped, lineHeaders(dropped))).status, 200)
+  assert.equal((await plain.storedEvents()).length, 0)
+  // Listed group + listed sender: queued. Unlisted sender in a listed group: dropped.
+  const configured = await startConfiguredWorker(undefined, {
+    ...secrets,
+    LINE_ALLOWED_GROUP_IDS: 'G1',
+  })
+  t.after(() => configured.close())
+  const ok = groupEvent('G1', 'U1')
+  assert.equal((await post(configured.url, 'line', ok, lineHeaders(ok))).status, 200)
+  assert.equal((await configured.storedEvents()).length, 1)
+  const stranger = groupEvent('G1', 'U9')
+  assert.equal((await post(configured.url, 'line', stranger, lineHeaders(stranger))).status, 200)
+  assert.equal((await configured.storedEvents()).length, 1)
+  // Capture mode forwards any group message and marks it.
+  const capturing = await startConfiguredWorker(undefined, {
+    ...secrets,
+    LINE_CAPTURE_GROUPS: '1',
+  })
+  t.after(() => capturing.close())
+  const probe = groupEvent('G9', 'U9')
+  assert.equal((await post(capturing.url, 'line', probe, lineHeaders(probe))).status, 200)
+  const rows = await capturing.storedEvents()
+  assert.equal(rows.length, 1)
+  assert.equal(JSON.parse(rows[0].text).capture, true)
+})
+
 test('Slack queues UTF-8 previews with channel and message timestamps for long posts and edits', async (t) => {
   const worker = await startConfiguredWorker(undefined, secrets)
   t.after(() => worker.close())

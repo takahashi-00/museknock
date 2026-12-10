@@ -382,13 +382,21 @@ export class Inbox extends DurableObject<MuseBindings> {
       // is the original LINE event JSON; the provider already ran the allowlist.
       try {
         const original = JSON.parse(event.text) as {
-          source?: { type?: string; userId?: string }
+          source?: { type?: string; userId?: string; groupId?: string }
           timestamp?: number
         }
-        if (original.source?.type === 'user' && original.source.userId) {
+        // The reply destination is the user (1:1) or the group the message
+        // came from; the store keeps it in the request record's userId slot.
+        const destination =
+          original.source?.type === 'group'
+            ? original.source.groupId
+            : original.source?.type === 'user'
+              ? original.source.userId
+              : undefined
+        if (destination) {
           this.queue.recordLineRequest(
             receipt.id,
-            original.source.userId,
+            destination,
             original.timestamp ?? Date.now(),
           )
         }
