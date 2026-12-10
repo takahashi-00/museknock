@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { sideChatId } from './muse-device.ts'
 import type { Inbox } from './inbox.ts'
 
-export type McpRole = 'read' | 'admin' | 'recovery'
+export type McpRole = 'read' | 'admin' | 'recovery' | 'reply'
 
 type DeliveryControls = Pick<
   DurableObjectStub<Inbox>,
@@ -19,6 +19,7 @@ type DeliveryControls = Pick<
   | 'createBrowserSetupLink'
   | 'createSettingsLink'
   | 'sendTestNotification'
+  | 'replyToLine'
 >
 
 const readOnly = { readOnlyHint: true, openWorldHint: false }
@@ -46,6 +47,7 @@ export async function handleMcp(
   }
 
   const server = new McpServer({ name: 'museknock', version: '0.1.0' })
+  if (role !== 'reply') {
   server.registerTool(
     'get_setup_status',
     {
@@ -99,6 +101,7 @@ export async function handleMcp(
     },
     async () => result(await inbox.breakerStatus()),
   )
+  }
 
   if (role === 'recovery') {
     server.registerTool(
@@ -220,6 +223,51 @@ export async function handleMcp(
       },
     )
 
+  }
+
+  if (role === 'reply') {
+    server.registerTool(
+      'reply_to_line',
+      {
+        description:
+          'Reply once to a LINE user whose message arrived through this Worker. Pass the delivery ID from the LINE notification and the reply text; the Worker resolves the destination from that delivery. A delivery can be answered only once, and sends stop at 180 LINE push messages per month.',
+        inputSchema: {
+          id: z.uuid().describe('Delivery ID of the LINE notification being answered.'),
+          text: z
+            .string()
+            .min(1)
+            .max(5000)
+            .describe('Reply text to send to the LINE user.'),
+        },
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
+      },
+      async ({ id, text }) => {
+        const outcome = await inbox.replyToLine(id, text)
+        switch (outcome.state) {
+          case 'replied':
+            return result(outcome)
+          case 'missing':
+            return failure('No LINE request found for this delivery ID.')
+          case 'already_replied':
+            return failure('This LINE message already has a reply.')
+          case 'in_progress':
+            return failure('A reply to this LINE message is already being sent. Retry shortly.')
+          case 'limit_reached':
+            return failure(`Monthly LINE push limit reached (${outcome.count} sent this month).`)
+          case 'unconfigured':
+            return failure('Set LINE_CHANNEL_ACCESS_TOKEN in the Worker secrets first.')
+          case 'send_failed':
+            return failure(
+              `LINE did not accept the reply (${outcome.outcome}). Retry with the same delivery ID.`,
+            )
+        }
+      },
+    )
   }
 
   const transport = new WebStandardStreamableHTTPServerTransport({

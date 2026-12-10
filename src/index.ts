@@ -224,6 +224,7 @@ mcp.use(
       if (await matches(token, c.env.MCP_ADMIN_TOKEN)) c.set('role', 'admin')
       else if (await matches(token, c.env.MCP_RECOVERY_TOKEN)) c.set('role', 'recovery')
       else if (await matches(token, c.env.MCP_TOKEN)) c.set('role', 'read')
+      else if (await matches(token, c.env.MCP_REPLY_TOKEN)) c.set('role', 'reply')
       else return false
       return true
     },

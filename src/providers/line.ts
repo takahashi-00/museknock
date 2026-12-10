@@ -44,13 +44,29 @@ export async function line(
 
   const parsed = webhook.safeParse(parseJson(body))
   if (!parsed.success) throw new HTTPException(400, { message: 'Invalid LINE event batch' })
+  // v1 allowlist: only 1:1 text messages from listed userIds reach Muse.
+  // Fail closed: with no list configured, nothing is forwarded. Everything
+  // dropped (groups, rooms, non-text, unsend, unlisted users) still gets the
+  // 200 below, so LINE never retries or disables the webhook.
+  const allowed = new Set(
+    (env.LINE_ALLOWED_USER_IDS ?? '')
+      .split(',')
+      .map((id) => id.trim())
+      .filter(Boolean),
+  )
+  const forwardable = parsed.data.events.filter(
+    (event) =>
+      allowed.size > 0 &&
+      event.type === 'message' &&
+      event.message?.type === 'text' &&
+      event.source?.type === 'user' &&
+      !!event.source.userId &&
+      allowed.has(event.source.userId),
+  )
   return {
-    retractedMessageIds: parsed.data.events.flatMap((event) =>
-      event.type === 'unsend' && event.unsend ? [event.unsend.messageId] : [],
-    ),
-    events: parsed.data.events.map(({ webhookEventId, ...event }) => ({
+    events: forwardable.map(({ webhookEventId, ...event }) => ({
       key: webhookEventId,
-      messageId: event.type === 'message' ? event.message?.id : undefined,
+      messageId: event.message?.id,
       type: event.type.toLowerCase(),
       text: JSON.stringify(event),
     })),

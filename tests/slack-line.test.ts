@@ -8,6 +8,7 @@ import { startConfiguredWorker, startWorker } from './worker.ts'
 const secrets = {
   SLACK_SIGNING_SECRET: 'slack-signing-key',
   LINE_CHANNEL_SECRET: 'line-channel-key',
+  LINE_ALLOWED_USER_IDS: 'U1',
 }
 
 function slackHeaders(body: string, offset = 0) {
@@ -49,7 +50,16 @@ test('Slack and LINE verify signed connection checks before device and destinati
     event_id: 'Ev1',
     event: { type: 'app_mention', text: 'Hi' },
   })
-  const line = JSON.stringify({ events: [{ type: 'follow', webhookEventId: 'ID1' }] })
+  const line = JSON.stringify({
+    events: [
+      {
+        type: 'message',
+        webhookEventId: 'ID1',
+        source: { type: 'user', userId: 'U1' },
+        message: { type: 'text', id: 'm1', text: 'Hi' },
+      },
+    ],
+  })
   assert.equal((await post(worker.url, 'slack', slack, slackHeaders(slack))).status, 503)
   assert.equal((await post(worker.url, 'line', line, lineHeaders(line))).status, 503)
 })
@@ -96,6 +106,7 @@ test('Slack and LINE queue callbacks under their own source and accept retries w
   const events = Array.from({ length: 10 }, (_, n) => ({
     type: 'message',
     webhookEventId: 'ID' + n,
+    source: { type: 'user', userId: 'U1' },
     message: { type: 'text', id: String(n), text: '桜' },
   }))
   for (let attempt = 0; attempt < 2; ++attempt) {
@@ -128,6 +139,7 @@ test('LINE retains message text and omits provider credentials and reply capabil
           type: 'message',
           webhookEventId: 'ID' + expected,
           replyToken: long,
+          source: { type: 'user', userId: 'U1' },
           message: { type: 'text', id: 'm1', text, quoteToken: long },
         },
       ],

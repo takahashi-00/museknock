@@ -20,6 +20,21 @@ type SideChat = { name: string; sessionId: string }
 type SideChatTarget = SideChat & { vmId: string }
 type SideChats = { active: string | null; chats: SideChat[] }
 type RuleRow = { source: string; paused: number; types: string }
+export type LineRequest = {
+  id: string
+  userId: string
+  receivedAt: number
+  state: 'pending' | 'sending' | 'replied' | 'failed'
+  repliedAt: number | null
+  latencyMs: number | null
+  outcome: string | null
+}
+export type LineReplyClaim =
+  | { state: 'claimed'; request: LineRequest }
+  | { state: 'missing' }
+  | { state: 'already_replied' }
+  | { state: 'in_progress' }
+  | { state: 'limit_reached'; month: string; count: number }
 
 const minute = 60_000
 const ingressPerMinute = 10
@@ -137,6 +152,19 @@ export class DeliveryQueue {
         PRIMARY KEY (destination, name)
       );
       CREATE UNIQUE INDEX IF NOT EXISTS active_side_chat ON side_chats(destination) WHERE active = 1;
+      CREATE TABLE IF NOT EXISTS line_requests (
+        id TEXT NOT NULL PRIMARY KEY,
+        userId TEXT NOT NULL,
+        receivedAt INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'pending',
+        repliedAt INTEGER,
+        latencyMs INTEGER,
+        outcome TEXT
+      );
+      CREATE TABLE IF NOT EXISTS line_push_months (
+        month TEXT NOT NULL PRIMARY KEY,
+        count INTEGER NOT NULL DEFAULT 0
+      );
     `)
   }
 
@@ -440,6 +468,59 @@ export class DeliveryQueue {
     return reason ? { ...status, reason } : status
   }
 
+  recordLineRequest(id: string, userId: string, receivedAt: number) {
+    this.sql.exec(
+      'INSERT OR IGNORE INTO line_requests (id, userId, receivedAt) VALUES (?, ?, ?)',
+      id, userId, receivedAt,
+    )
+  }
+
+  linePushCount(month: string): number {
+    const row = this.sql
+      .exec<{ count: number }>('SELECT count FROM line_push_months WHERE month = ?', month)
+      .toArray()[0]
+    return row?.count ?? 0
+  }
+
+  claimLineReply(id: string, month: string, limit: number): LineReplyClaim {
+    return this.storage.transactionSync(() => {
+      const row = this.sql
+        .exec<LineRequest>(
+          'SELECT id, userId, receivedAt, state, repliedAt, latencyMs, outcome FROM line_requests WHERE id = ?',
+          id,
+        )
+        .toArray()[0]
+      if (!row) return { state: 'missing' } as const
+      if (row.state === 'replied') return { state: 'already_replied' } as const
+      if (row.state === 'sending') return { state: 'in_progress' } as const
+      const count = this.linePushCount(month)
+      if (count >= limit) return { state: 'limit_reached', month, count } as const
+      this.sql.exec("UPDATE line_requests SET state = 'sending' WHERE id = ?", id)
+      return { state: 'claimed', request: { ...row, state: 'sending' } } as const
+    })
+  }
+
+  completeLineReply(id: string, month: string, latencyMs: number): number {
+    return this.storage.transactionSync(() => {
+      this.sql.exec(
+        "UPDATE line_requests SET state = 'replied', repliedAt = ?, latencyMs = ?, outcome = 'sent' WHERE id = ? AND state = 'sending'",
+        Date.now(), latencyMs, id,
+      )
+      this.sql.exec(
+        'INSERT INTO line_push_months (month, count) VALUES (?, 1) ON CONFLICT(month) DO UPDATE SET count = count + 1',
+        month,
+      )
+      return this.linePushCount(month)
+    })
+  }
+
+  failLineReply(id: string, outcome: string) {
+    this.sql.exec(
+      "UPDATE line_requests SET state = 'failed', outcome = ? WHERE id = ? AND state = 'sending'",
+      outcome, id,
+    )
+  }
+
   breakerStatus(): BreakerStatus {
     return this.breaker?.status() ?? { state: 'disabled' }
   }
@@ -515,6 +596,10 @@ export class DeliveryQueue {
     this.sql.exec(
       "UPDATE events SET state = 'unknown', outcome = 'unknown', text = '' WHERE state = 'sending' AND startedAt <= ?",
       now - deliveryTimeout,
+    )
+    this.sql.exec(
+      "DELETE FROM line_requests WHERE receivedAt <= ? AND state != 'sending'",
+      now - historyLifetime,
     )
     this.sql.exec(
       "DELETE FROM events WHERE createdAt <= ? AND state NOT IN ('queued', 'sending') AND createdAt + heldMs <= ?",

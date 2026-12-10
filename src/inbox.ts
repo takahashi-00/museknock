@@ -15,12 +15,15 @@ import type { BatchResult, Claim, Outcome } from './delivery.ts'
 export type MuseBindings = MuseDeviceBindings & {
   CIRCUIT_BREAKER?: string
   CREDENTIAL_ENCRYPTION_KEY?: string
+  LINE_CHANNEL_ACCESS_TOKEN?: string
   DISCORD_CHANNEL_ID?: string
   DISCORD_BOT_TOKEN?: string
   BLUESKY_DID?: string
   BLUESKY_IDENTIFIER?: string
   BLUESKY_APP_PASSWORD?: string
 }
+
+const linePushMonthlyLimit = 180
 
 export class Inbox extends DurableObject<MuseBindings> {
   private queue: DeliveryQueue
@@ -374,6 +377,25 @@ export class Inbox extends DurableObject<MuseBindings> {
     if (!this.credentialStorageReady) return { credentialStorageUnavailable: true } as const
     if (!this.device || this.ctx.storage.kv.get(`rejected:${this.pairing}`)) return { missingDevice: true } as const
     const receipt = this.queue.enqueue(event)
+    if ('id' in receipt && event.source === 'line') {
+      // Remember where a reply to this delivery must go. The notification text
+      // is the original LINE event JSON; the provider already ran the allowlist.
+      try {
+        const original = JSON.parse(event.text) as {
+          source?: { type?: string; userId?: string }
+          timestamp?: number
+        }
+        if (original.source?.type === 'user' && original.source.userId) {
+          this.queue.recordLineRequest(
+            receipt.id,
+            original.source.userId,
+            original.timestamp ?? Date.now(),
+          )
+        }
+      } catch {
+        // Non-JSON LINE text has no resolvable destination; it cannot be answered.
+      }
+    }
     if ('state' in receipt && receipt.state === 'queued') {
       const alarm = await this.ctx.storage.getAlarm()
       if (alarm === null || !receipt.duplicate) {
@@ -545,6 +567,46 @@ export class Inbox extends DurableObject<MuseBindings> {
     } finally {
       queue.finish(event.id, attempt, outcome)
     }
+  }
+
+  async replyToLine(id: string, text: string) {
+    const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
+    if (!token) return { state: 'unconfigured' } as const
+    const requestId = id.toLowerCase()
+    // LINE quotas run on Japan time; the 180 cap stays under the free-plan 200.
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit',
+    }).formatToParts(new Date())
+    const month = `${parts.find((part) => part.type === 'year')!.value}-${parts.find((part) => part.type === 'month')!.value}`
+    const claim = this.queue.claimLineReply(requestId, month, linePushMonthlyLimit)
+    if (claim.state !== 'claimed') return claim
+    const startedAt = Date.now()
+    let response: Response
+    try {
+      response = await fetch('https://api.line.me/v2/bot/message/push', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          'X-Line-Retry-Key': requestId,
+        },
+        body: JSON.stringify({
+          to: claim.request.userId,
+          messages: [{ type: 'text', text }],
+        }),
+      })
+    } catch {
+      this.queue.failLineReply(requestId, 'network_error')
+      return { state: 'send_failed', outcome: 'network_error' } as const
+    }
+    const latencyMs = Date.now() - startedAt
+    if (!response.ok) {
+      const outcome = 'line_http_' + response.status
+      this.queue.failLineReply(requestId, outcome)
+      return { state: 'send_failed', outcome } as const
+    }
+    const monthCount = this.queue.completeLineReply(requestId, month, latencyMs)
+    return { state: 'replied', id: requestId, latencyMs, monthCount } as const
   }
 
   breakerStatus() {
