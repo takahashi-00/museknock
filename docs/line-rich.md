@@ -217,7 +217,10 @@ DO tables the LIFF app uses, and confirms through the free Reply API;
 nothing is forwarded to Muse:
 
 - 「牛乳買って」「牛乳、卵とパン買ってきて」「買い物リストに洗剤」
-  「トイレットペーパー追加して」 → shopping list (、・と separated)
+  「トイレットペーパー追加して」 → shopping list (、・と separated).
+  Quantities ride along in the item name wherever written:
+  「コーヒー買って2本」「卵買ってきて3個」「コーヒーを2本買って」
+  「コーヒー2本買って」 all add 「コーヒー 2本」
 - 「メモ：…」「メモして …」 → family memo
 - 「予定：12/25 クリスマス」「予定：明日 病院」
   「予定：2027-01-01 初詣」 → family schedule (M/D rolls to next
@@ -228,7 +231,11 @@ Patterns are deliberately strict: sentences like
 not match and forward to Muse as usual. Parsing lives in
 `src/line-family-chat.ts`.
 
-**Morning notice**: a Cron Trigger (`30 22 * * *` UTC = 7:30 JST)
+**Morning notice** (disabled 2026-12-11 at the owner's request —
+「朝通知は不要」): the Cron Trigger (`30 22 * * *` UTC = 7:30 JST)
+was removed from `wrangler.jsonc`, so nothing is sent. The handler
+(`sendLineMorningNotice`) and its tests remain; re-adding
+`30 22 * * *` to `triggers.crons` re-enables it. When enabled it
 sends one short message to the family group — today's family
 schedule, Kasukabe weather from Open-Meteo (35.98, 139.75, no API
 key; the line is dropped if the fetch fails), garbage day, and the
@@ -240,7 +247,8 @@ per-date claim keeps it to once a day.
 **Garbage days** are owner-configured (empty by default, so no line
 until set): `/garbage 月,木 燃えるゴミ` sets, `/garbage` lists,
 `/garbage 削除 燃えるゴミ` deletes. Stored in DO table
-`line_garbage_days`; the morning notice adds 「今日は◯◯の日です」.
+`line_garbage_days`; when the morning notice is enabled it adds
+「今日は◯◯の日です」 (the notice is currently disabled, see above).
 
 **Family relay**: the rich-menu 「家族へ連絡」 button sends
 「家族へ連絡したい」 in the 1:1 talk; the Worker asks for the

@@ -726,6 +726,25 @@ test('family chat-add patterns match clearly and never swallow conversation', ()
   assert.deepEqual(parseFamilyChatAdd('トイレットペーパー追加して', now), {
     kind: 'shopping', items: ['トイレットペーパー'],
   })
+  // Quantities ride along in the item name, wherever they are written.
+  assert.deepEqual(parseFamilyChatAdd('コーヒー買って2本', now), {
+    kind: 'shopping', items: ['コーヒー 2本'],
+  })
+  assert.deepEqual(parseFamilyChatAdd('卵買ってきて3個', now), {
+    kind: 'shopping', items: ['卵 3個'],
+  })
+  assert.deepEqual(parseFamilyChatAdd('コーヒーを2本買って', now), {
+    kind: 'shopping', items: ['コーヒー 2本'],
+  })
+  assert.deepEqual(parseFamilyChatAdd('コーヒー2本買って', now), {
+    kind: 'shopping', items: ['コーヒー 2本'],
+  })
+  assert.deepEqual(parseFamilyChatAdd('牛乳、卵買って2個', now), {
+    kind: 'shopping', items: ['牛乳', '卵 2個'],
+  })
+  assert.deepEqual(parseFamilyChatAdd('買い物リストにコーヒー２本', now), {
+    kind: 'shopping', items: ['コーヒー 2本'],
+  })
   assert.deepEqual(parseFamilyChatAdd('メモ：鍵は玄関の鉢の下', now), {
     kind: 'memo', text: '鍵は玄関の鉢の下',
   })
@@ -749,6 +768,10 @@ test('family chat-add patterns match clearly and never swallow conversation', ()
   // Conversation is not an add.
   assert.equal(parseFamilyChatAdd('明日買い物行くから牛乳買っておいて', now), null)
   assert.equal(parseFamilyChatAdd('牛乳買ってくれる？', now), null)
+  assert.equal(parseFamilyChatAdd('コーヒー買って2本くらい', now), null)
+  assert.equal(parseFamilyChatAdd('コーヒー買って2本でいいよ', now), null)
+  assert.equal(parseFamilyChatAdd('明日コーヒー買って2本', now), null)
+  assert.equal(parseFamilyChatAdd('2本買って', now), null)
   assert.equal(parseFamilyChatAdd('何か買って', now), null)
   assert.equal(parseFamilyChatAdd('買い物リスト', now), null)
   assert.equal(parseFamilyChatAdd('今日の予定を教えて', now), null)

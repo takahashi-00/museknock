@@ -785,7 +785,7 @@ export class Inbox extends DurableObject<MuseBindings> {
         '/approve-user <番号> … 家族メンバーを承認（リッチメニューも付与）',
         '/disallow-user <番号> … 承認済みメンバーを停止',
         '/garbage … ゴミの日設定の一覧',
-        '/garbage 月,木 燃えるゴミ … ゴミの日を設定（朝の通知に入ります）',
+        '/garbage 月,木 燃えるゴミ … ゴミの日を設定',
         '/garbage 削除 燃えるゴミ … 設定を削除',
         '「買い物リスト」または /list … 買い物リストの中身を表示（家族も使えます）',
         '「牛乳買って」「メモ：…」「予定：12/25 …」… 家族アプリへ追加（家族も使えます）',
@@ -942,7 +942,7 @@ export class Inbox extends DurableObject<MuseBindings> {
           reply = '使い方: /garbage 月,木 燃えるゴミ（曜日は日〜土）'
         } else {
           this.queue.setGarbageDays(label, days)
-          reply = `設定しました：${label}は${days.sort((a, b) => a - b).map((day) => `${weekdayNames[day]}曜`).join('・')}。朝の通知に入ります。`
+          reply = `設定しました：${label}は${days.sort((a, b) => a - b).map((day) => `${weekdayNames[day]}曜`).join('・')}。`
         }
       } else {
         reply = '使い方: /garbage 月,木 燃えるゴミ、/garbage で一覧、/garbage 削除 燃えるゴミ'

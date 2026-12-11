@@ -242,6 +242,9 @@ export default {
   fetch: app.fetch,
   async scheduled(controller: ScheduledController, env: WorkerEnv['Bindings']) {
     // 22:30 UTC = 7:30 JST: the family-group morning notice.
+    // Disabled 2026-12-11 at the owner's request: the cron trigger was
+    // removed from wrangler.jsonc, so this branch never fires in
+    // production. Re-adding "30 22 * * *" to triggers.crons re-enables it.
     if (controller.cron === '30 22 * * *') {
       await inbox(env).sendLineMorningNotice()
       return
