@@ -704,9 +704,10 @@ export class DeliveryQueue {
   // Dynamic user allowlist managed by the owner's /approve-user and
   // /disallow-user LINE commands. A stored row decides; users without a
   // row fall back to the LINE_ALLOWED_USER_IDS environment list. Family
-  // members detected via follow/memberJoined events sit in
-  // line_pending_users until the owner approves them; approval also links
-  // the family rich menu (handled by the Inbox).
+  // members detected via follow/memberJoined events or by speaking in an
+  // allowed group sit in line_pending_users until the owner approves
+  // them; approval also links the family rich menu (handled by the
+  // Inbox).
   lineUserDynamic(userId: string): boolean | undefined {
     const row = this.sql
       .exec<{ allowed: number }>(
@@ -734,6 +735,16 @@ export class DeliveryQueue {
          lastSeenAt = excluded.lastSeenAt`,
       userId, displayName ?? null, source, groupId ?? null, now, now,
     )
+  }
+
+  linePendingUserKnown(userId: string): boolean {
+    const row = this.sql
+      .exec<{ userId: string }>(
+        'SELECT userId FROM line_pending_users WHERE userId = ?',
+        userId,
+      )
+      .toArray()[0]
+    return row !== undefined
   }
 
   listLinePendingUsers(): {

@@ -276,6 +276,10 @@ export async function line(
   // allowed from inside it; the Inbox intercepts them before delivery.
   // follow/memberJoined events never reach Muse: they only record the
   // user as pending until the owner approves them with /approve-user.
+  // The same applies to a non-allowlisted sender speaking in an allowed
+  // group: recorded as pending (with display name), never forwarded and
+  // never answered, so a family member only has to say one word in the
+  // group to show up in /pending-users.
   const allowed = idList(env.LINE_ALLOWED_USER_IDS)
   const allowedGroups = idList(env.LINE_ALLOWED_GROUP_IDS)
   const captureGroups = (env.LINE_CAPTURE_GROUPS ?? '') === '1'
@@ -316,8 +320,14 @@ export async function line(
     } catch {
       // Still record; approval is owner-gated either way.
     }
+    let known = false
+    try {
+      known = await inbox.linePendingUserKnown(userId)
+    } catch {
+      // Fall through and fetch the display name again.
+    }
     let displayName: string | undefined
-    if (token) {
+    if (token && !known) {
       displayName = await profileDisplayName(
         token,
         groupId
@@ -381,7 +391,22 @@ export async function line(
           (message!.mention?.mentionees ?? []).some((mentionee) => mentionee.isSelf === true)
       }
     }
-    if (!forward) continue
+    if (!forward) {
+      // Family detection from group speech: a non-allowlisted sender in
+      // an allowed group is noted as pending only. No forwarding, no
+      // reply; approval stays with the owner's /approve-user command.
+      if (
+        !isPostback &&
+        source?.type === 'group' &&
+        source.groupId &&
+        source.userId &&
+        !senderAllowed &&
+        (await groupAllowed(source.groupId))
+      ) {
+        await notePending(source.userId, 'groupMessage', source.groupId)
+      }
+      continue
+    }
 
     const { webhookEventId, replyToken, ...rest } = event
     const forwarded: Record<string, unknown> = { ...rest }

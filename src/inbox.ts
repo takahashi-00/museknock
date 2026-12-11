@@ -466,9 +466,13 @@ export class Inbox extends DurableObject<MuseBindings> {
   }
 
   // Dynamic user allowlist lookup / pending-user recording for the LINE
-  // provider (follow and memberJoined detection).
+  // provider (follow, memberJoined, and group-message detection).
   lineUserDynamic(userId: string): boolean | undefined {
     return this.queue.lineUserDynamic(userId)
+  }
+
+  linePendingUserKnown(userId: string): boolean {
+    return this.queue.linePendingUserKnown(userId)
   }
 
   noteLinePendingUser(
@@ -564,13 +568,20 @@ export class Inbox extends DurableObject<MuseBindings> {
     } else if (command === '/pending-users' || (command === '/approve-user' && args.length === 0)) {
       const pending = this.queue.listLinePendingUsers()
       if (!pending.length) {
-        reply = '承認待ちのメンバーはいません。家族が友だち追加するかグループに参加すると、ここに表示されます。'
+        reply =
+          '承認待ちのメンバーはいません。家族が友だち追加・グループ参加・グループで発言すると、ここに表示されます。'
       } else {
+        const sourceLabel = (source: string) =>
+          source === 'follow'
+            ? '友だち追加'
+            : source === 'groupMessage'
+              ? 'グループ発言'
+              : 'グループ参加'
         reply = [
           '承認待ちメンバー',
           ...pending.map(
             (user, index) =>
-              `${index + 1}. ${user.displayName ?? `…${user.userId.slice(-6)}`}（${user.source === 'follow' ? '友だち追加' : 'グループ参加'}）`,
+              `${index + 1}. ${user.displayName ?? `…${user.userId.slice(-6)}`}（${sourceLabel(user.source)}）`,
           ),
           '/approve-user <番号> で承認します。',
         ].join('\n')
@@ -1107,12 +1118,12 @@ export class Inbox extends DurableObject<MuseBindings> {
   }
 
   // Family rich menu: created once via the admin tool and linked per user
-  // when the owner approves a family member. It is deliberately NOT the
-  // default menu, so the owner's own 1:1 talk stays menu-free.
+  // to the owner and to family members the owner approves. It is
+  // deliberately NOT the default menu, so nobody else gets it.
   private async linkLineRichMenu(userId: string): Promise<boolean> {
     const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
     const richMenuId = this.queue.lineRichMenuId()
-    if (!token || !richMenuId || userId === lineOwnerId(this.env)) return false
+    if (!token || !richMenuId) return false
     try {
       const response = await fetch(
         `https://api.line.me/v2/bot/user/${encodeURIComponent(userId)}/richmenu/${encodeURIComponent(richMenuId)}`,
@@ -1209,11 +1220,15 @@ export class Inbox extends DurableObject<MuseBindings> {
     }
     const previousId = this.queue.lineRichMenuId()
     this.queue.setLineRichMenuId(richMenuId)
-    // Link already-approved family members to the new menu, then remove
-    // superseded menus with the same name (never the default menu: this
-    // menu is per-user only, and the owner is excluded).
+    // Link the owner and already-approved family members to the new menu,
+    // then remove superseded menus with the same name (never the default
+    // menu: this menu is per-user only).
     let linked = 0
+    const owner = lineOwnerId(this.env)
+    const ownerLinked = owner ? await this.linkLineRichMenu(owner) : false
+    if (ownerLinked) linked++
     for (const user of this.queue.listLineDynamicUsers()) {
+      if (user.userId === owner) continue
       if (user.allowed === 1 && (await this.linkLineRichMenu(user.userId))) linked++
     }
     try {
@@ -1246,6 +1261,7 @@ export class Inbox extends DurableObject<MuseBindings> {
       richMenuId,
       replaced: previousId !== undefined && previousId !== richMenuId,
       linkedUsers: linked,
+      ownerLinked,
       defaultMenu: false,
     } as const
   }

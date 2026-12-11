@@ -48,11 +48,15 @@ and the group recipient charge.
   `/disallow-group` commands store a per-group decision in the Worker
   that overrides `LINE_ALLOWED_GROUP_IDS`.
 - **Family member detection**: `follow` and `memberJoined` events record
-  the user (with display name) in a pending list. Nothing is forwarded
-  for them until the owner approves with `/approve-user`; approval adds
-  them to the dynamic user allowlist (overriding
+  the user (with display name) in a pending list, and so does a message
+  from a non-allowlisted sender in an allowed group (display name from
+  the Group Member Profile API) — a family member only has to say one
+  word in the group to appear in `/pending-users`. Nothing is forwarded
+  or answered for them until the owner approves with `/approve-user`;
+  approval adds them to the dynamic user allowlist (overriding
   `LINE_ALLOWED_USER_IDS`) and links the family rich menu to them.
-  `/disallow-user` stops them again and unlinks the menu.
+  `/disallow-user` stops them again and unlinks the menu (and speaking
+  in the group afterwards does not re-add them to the pending list).
 
 ## Replies
 
@@ -110,11 +114,10 @@ destination resolved only from the allowlists, UUID idempotency key,
 `setup_line_rich_menu` creates the 3x2 family menu (買い物リスト /
 今日の予定 / 天気 / 調べもの / 家族へ連絡 / ヘルプ, message actions;
 2500x1686 JPEG embedded in `src/line-rich-menu-image.ts`) and uploads
-its image. It is **never set as the default menu** and never linked to
-the owner, so the owner's 1:1 talk stays menu-free. Approved family
-members are linked per user (on `/approve-user`, and re-linked on
-setup); `/disallow-user` unlinks. Superseded menus with the same name
-are deleted after re-linking.
+its image. It is **never set as the default menu**; it is linked per
+user to the owner (on setup) and to approved family members (on
+`/approve-user`, and re-linked on setup). `/disallow-user` unlinks.
+Superseded menus with the same name are deleted after re-linking.
 
 ## LINE commands (owner only)
 

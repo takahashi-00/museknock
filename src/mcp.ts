@@ -394,7 +394,7 @@ export async function handleMcp(
       'setup_line_rich_menu',
       {
         description:
-          'Create (or replace) the family rich menu with the embedded Muse artwork and link it to already-approved family members. It is never set as the default menu and never linked to the owner; newly approved members are linked automatically by the /approve-user LINE command.',
+          'Create (or replace) the family rich menu with the embedded Muse artwork and link it to the owner and already-approved family members. It is never set as the default menu; newly approved members are linked automatically by the /approve-user LINE command.',
         annotations: lineSendAnnotations,
       },
       async () => {

@@ -444,17 +444,24 @@ test('follow detection, owner approval, and per-user rich menu link', async (t) 
   const admin = await connect(new URL('/mcp', worker.url), 'MCP_ADMIN_TOKEN-test')
   t.after(() => admin.close())
 
-  // Rich menu setup creates + uploads, never sets a default, links nobody yet.
+  // Rich menu setup creates + uploads, never sets a default, and links
+  // the owner (U1) right away; family members link on approval.
   const setup = await admin.callTool({ name: 'setup_line_rich_menu', arguments: {} })
   assert.equal(setup.isError, undefined)
   const setupBody = setup.structuredContent as {
     richMenuId: string
     linkedUsers: number
+    ownerLinked: boolean
     defaultMenu: boolean
   }
   assert.equal(setupBody.richMenuId, 'menu-1')
-  assert.equal(setupBody.linkedUsers, 0)
+  assert.equal(setupBody.linkedUsers, 1)
+  assert.equal(setupBody.ownerLinked, true)
   assert.equal(setupBody.defaultMenu, false)
+  assert.ok(
+    calls.some((call) => call.url === '/v2/bot/user/U1/richmenu/menu-1'),
+    'menu linked to owner at setup',
+  )
   assert.ok(calls.some((call) => call.url === '/v2/bot/richmenu' && call.method === 'POST'))
   assert.ok(
     calls.some((call) => call.url === '/v2/bot/richmenu/menu-1/content'),
@@ -488,10 +495,6 @@ test('follow detection, owner approval, and per-user rich menu link', async (t) 
     calls.some((call) => call.url === '/v2/bot/user/U2/richmenu/menu-1'),
     'menu linked to approved member',
   )
-  assert.ok(
-    !calls.some((call) => call.url.startsWith('/v2/bot/user/U1/richmenu')),
-    'owner gets no menu',
-  )
 
   // Now U2 can talk; disallow stops them again and unlinks the menu.
   assert.equal(
@@ -513,6 +516,59 @@ test('follow detection, owner approval, and per-user rich menu link', async (t) 
     200,
   )
   assert.equal((await worker.storedEvents()).length, 1)
+})
+
+test('group speech from a non-allowlisted sender records a pending user only', async (t) => {
+  const calls: LineCall[] = []
+  const worker = await startConfiguredWorker(lineOutbound(calls), secrets)
+  t.after(() => worker.close())
+
+  // U3 speaks in the allowed group G1: pending only, nothing forwarded,
+  // no reply sent. A second message does not duplicate the entry.
+  const group = { type: 'group', groupId: 'G1', userId: 'U3' }
+  assert.equal((await postLine(worker.url, [textEvent('G1A', 'やっほー', group)])).status, 200)
+  assert.equal((await postLine(worker.url, [textEvent('G1B', 'もう一言', group)])).status, 200)
+  assert.equal((await worker.storedEvents()).length, 0)
+  assert.ok(
+    !calls.some((call) => call.url === '/v2/bot/message/reply'),
+    'no reply to pending sender',
+  )
+
+  // U4 speaks in a group that is not allowed: not recorded at all.
+  assert.equal(
+    (
+      await postLine(worker.url, [
+        textEvent('G2A', 'よそのグループ', { type: 'group', groupId: 'G2', userId: 'U4' }),
+      ])
+    ).status,
+    200,
+  )
+
+  // Owner sees exactly one pending member, detected from group speech,
+  // with the display name from the Group Member Profile API.
+  assert.equal((await postLine(worker.url, [textEvent('G1C', '/pending-users')])).status, 200)
+  const listReply = calls.find((call) => call.url === '/v2/bot/message/reply')
+  assert.ok(listReply)
+  const listText = (listReply.body.messages as Record<string, unknown>[])[0].text as string
+  assert.match(listText, /1\. たろう（グループ発言）/)
+  assert.doesNotMatch(listText, /2\./)
+
+  // Approval lets U3 talk in the group; after disallow, speaking again
+  // does not put them back on the pending list.
+  assert.equal((await postLine(worker.url, [textEvent('G1D', '/approve-user 1')])).status, 200)
+  assert.equal((await postLine(worker.url, [textEvent('G1E', '承認後の投稿', group)])).status, 200)
+  assert.equal((await worker.storedEvents()).length, 1)
+  assert.equal((await postLine(worker.url, [textEvent('G1F', '/disallow-user 1')])).status, 200)
+  assert.equal((await postLine(worker.url, [textEvent('G1G', '停止後の投稿', group)])).status, 200)
+  assert.equal((await worker.storedEvents()).length, 1)
+  calls.length = 0
+  assert.equal((await postLine(worker.url, [textEvent('G1H', '/pending-users')])).status, 200)
+  const emptyReply = calls.find((call) => call.url === '/v2/bot/message/reply')
+  assert.ok(emptyReply)
+  assert.match(
+    (emptyReply.body.messages as Record<string, unknown>[])[0].text as string,
+    /承認待ちのメンバーはいません/,
+  )
 })
 
 async function fixtureDeliveryId(
