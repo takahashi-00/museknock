@@ -780,7 +780,9 @@ test('family chat-add patterns match clearly and never swallow conversation', ()
 
 test('chat adds write to the family app and confirm by reply, unforwarded', async (t) => {
   const calls: LineCall[] = []
-  const worker = await startConfiguredWorker(lineOutbound(calls), secrets)
+  const worker = await startConfiguredWorker(lineOutbound(calls), {
+    ...secrets, LIFF_ID: '2013120410-gE8ARJg0',
+  })
   t.after(() => worker.close())
   const group = { type: 'group', groupId: 'G1', userId: 'U1' }
   assert.equal((await postLine(worker.url, [textEvent('A1', '牛乳、卵買って', group)])).status, 200)
@@ -797,6 +799,23 @@ test('chat adds write to the family app and confirm by reply, unforwarded', asyn
   assert.match(texts[0], /買い物リストに追加しました：牛乳、卵/)
   assert.match(texts[1], /家族メモに投稿しました/)
   assert.match(texts[2], /予定を登録しました：12\/\d+ 病院/)
+  // Each confirmation carries a Flex card (text + card in one free
+  // Reply call): shopping gets リストを見る + アプリを開く, memo and
+  // schedule get アプリを開く.
+  const flexOf = (call: LineCall) =>
+    (call.body.messages as Record<string, unknown>[])[1]
+  const shoppingFlex = flexOf(replies[0])
+  assert.equal(shoppingFlex.type, 'flex')
+  assert.equal(shoppingFlex.altText, '買い物リスト')
+  const shoppingJson = JSON.stringify(shoppingFlex)
+  assert.match(shoppingJson, /牛乳、卵を追加しました。未購入は2件です/)
+  assert.match(shoppingJson, /"label":"リストを見る"/)
+  assert.match(shoppingJson, /shopping-list:show/)
+  assert.match(shoppingJson, /https:\/\/liff\.line\.me\/2013120410-gE8ARJg0/)
+  assert.equal(flexOf(replies[1]).altText, '家族メモ')
+  assert.match(JSON.stringify(flexOf(replies[1])), /liff\.line\.me/)
+  assert.equal(flexOf(replies[2]).altText, '家族の予定')
+  assert.match(JSON.stringify(flexOf(replies[2])), /liff\.line\.me/)
   // The list display shows the chat-added items with the sender name.
   assert.equal((await postLine(worker.url, [textEvent('A4', '買い物リスト', group)])).status, 200)
   const list = calls.filter((call) => call.url === '/v2/bot/message/reply').at(-1)!
@@ -808,6 +827,16 @@ test('chat adds write to the family app and confirm by reply, unforwarded', asyn
     (await postLine(worker.url, [textEvent('A5', '明日買い物行くから牛乳買っておいて', group)])).status,
     200,
   )
+  assert.equal((await worker.storedEvents()).length, 1)
+  // A quantity after the verb adds with the quantity in the name.
+  assert.equal(
+    (await postLine(worker.url, [textEvent('A6', 'コーヒー買って2本', group)])).status,
+    200,
+  )
+  const quantityReply = calls.filter((call) => call.url === '/v2/bot/message/reply').at(-1)!
+  const quantityMessages = quantityReply.body.messages as Record<string, unknown>[]
+  assert.match(quantityMessages[0].text as string, /買い物リストに追加しました：コーヒー 2本/)
+  assert.match(JSON.stringify(quantityMessages[1]), /コーヒー 2本を追加しました。未購入は3件です/)
   assert.equal((await worker.storedEvents()).length, 1)
 })
 

@@ -231,6 +231,14 @@ Patterns are deliberately strict: sentences like
 not match and forward to Muse as usual. Parsing lives in
 `src/line-family-chat.ts`.
 
+The confirmation reply carries a Flex card next to the text (same
+free Reply call): shopping adds show 「買い物リスト」 with the added
+items and the unchecked count, plus 「リストを見る」 (postback
+`shopping-list:show`) and 「アプリを開く」 (LIFF URL from `LIFF_ID`)
+buttons; memo and schedule adds show their own card with the
+「アプリを開く」 button. Without `LIFF_ID` the app button is omitted
+(memo/schedule then confirm by text only).
+
 **Morning notice** (disabled 2026-12-11 at the owner's request —
 「朝通知は不要」): the Cron Trigger (`30 22 * * *` UTC = 7:30 JST)
 was removed from `wrangler.jsonc`, so nothing is sent. The handler

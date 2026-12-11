@@ -580,6 +580,10 @@ export class Inbox extends DurableObject<MuseBindings> {
     text: string,
     quickReplies?: LineQuickReply[],
   ) {
+    await this.replyLineMessages(event, textMessages(text, quickReplies))
+  }
+
+  private async replyLineMessages(event: HookEvent, messages: LineMessage[]) {
     const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
     if (!token || !event.lineReplyToken) return
     try {
@@ -591,7 +595,7 @@ export class Inbox extends DurableObject<MuseBindings> {
         },
         body: JSON.stringify({
           replyToken: event.lineReplyToken,
-          messages: textMessages(text, quickReplies),
+          messages,
         }),
         signal: AbortSignal.timeout(5000),
       })
@@ -648,7 +652,12 @@ export class Inbox extends DurableObject<MuseBindings> {
     if (!this.queue.claimLineCommand(event.key)) return receipt
     const userId = lineEvent.source!.userId!
     const name = await this.lineDisplayName(userId, lineEvent)
+    const liffId = validLiffId(this.env.LIFF_ID)
+    const appButton = liffId
+      ? [{ label: 'アプリを開く', url: `https://liff.line.me/${liffId}` }]
+      : []
     let reply: string
+    let card: LineCard | undefined
     if (add.kind === 'shopping') {
       const added: string[] = []
       for (const item of add.items) {
@@ -657,17 +666,51 @@ export class Inbox extends DurableObject<MuseBindings> {
       reply = added.length
         ? `買い物リストに追加しました：${added.join('、')}`
         : '買い物リストがいっぱいで追加できませんでした。'
+      if (added.length) {
+        const unchecked = this.queue
+          .listShoppingItems()
+          .filter((item) => !item.checked).length
+        card = {
+          title: '買い物リスト',
+          text: `${added.join('、')}を追加しました。未購入は${unchecked}件です`,
+          buttons: [
+            { label: 'リストを見る', data: shoppingListPostbackData },
+            ...appButton,
+          ],
+        }
+      }
     } else if (add.kind === 'memo') {
-      reply = this.addFamilyMemo(add.text, userId, name)
+      const posted = this.addFamilyMemo(add.text, userId, name)
+      reply = posted
         ? '家族メモに投稿しました。'
         : '家族メモがいっぱいで投稿できませんでした。'
+      if (posted && appButton.length) {
+        card = {
+          title: '家族メモ',
+          text: `「${add.text}」を投稿しました。`,
+          buttons: appButton,
+        }
+      }
     } else {
       const [, month, day] = add.date.split('-').map(Number)
-      reply = this.addFamilyEvent(add.date, add.title, null, userId, name)
+      const registered = this.addFamilyEvent(add.date, add.title, null, userId, name)
+      reply = registered
         ? `予定を登録しました：${month}/${day} ${add.title}`
         : '予定がいっぱいで登録できませんでした。'
+      if (registered && appButton.length) {
+        card = {
+          title: '家族の予定',
+          text: `${month}/${day} ${add.title}を登録しました。`,
+          buttons: appButton,
+        }
+      }
     }
-    await this.replyLineText(event, reply)
+    // Text + Flex card in one free Reply call, so the family can check
+    // the list / open the app straight from the confirmation.
+    await this.replyLineMessages(event, [
+      ...textMessages(reply),
+      ...(card ? cardMessages([card]) : []),
+    ])
     return receipt
   }
 
