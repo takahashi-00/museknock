@@ -7,6 +7,7 @@ import { bearerAuth } from 'hono/bearer-auth'
 import { timingSafeEqual } from 'hono/utils/buffer'
 import { distinctBearerTokens } from './bearer-tokens.ts'
 import { browserSetupHeaders, browserSetupPage, setupFailureText, setupLanguage } from './browser-setup-page.ts'
+import { liffRoutes } from './liff.ts'
 import { handleMcp, type McpRole } from './mcp.ts'
 import { registerProvider } from './provider.ts'
 import { settingsHeaders, settingsLanding, settingsPage } from './settings-page.ts'
@@ -32,6 +33,10 @@ const checkTokenRoles: MiddlewareHandler<WorkerEnv> = async (c, next) => {
   }
   return next()
 }
+
+// LIFF mini app (family shopping list); the endpoint URL registered in
+// the LINE console is https://<worker>/liff/
+app.route('/', liffRoutes())
 
 registerProvider(app, 'github', github)
 registerProvider(app, 'line', line)

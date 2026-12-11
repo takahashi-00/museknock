@@ -119,6 +119,37 @@ user to the owner (on setup) and to approved family members (on
 `/approve-user`, and re-linked on setup). `/disallow-user` unlinks.
 Superseded menus with the same name are deleted after re-linking.
 
+## LIFF mini app: family shopping list
+
+`GET /liff/` serves a single-page LIFF app (家族買い物リスト): list,
+add, check off, delete, and clear-checked, on one shared list stored
+in the Durable Object (`line_shopping_items`, max 500 items). The
+endpoint URL registered in the LINE console is
+`https://museknock.yusaku07240.workers.dev/liff/`.
+
+Auth: the client sends the LIFF ID token as a Bearer token to
+`/liff/api/items` (GET/POST, `PATCH`/`DELETE /liff/api/items/:id`,
+`POST /liff/api/items/clear-checked`). The Worker verifies it via
+`POST https://api.line.me/oauth2/v2.1/verify` with
+`client_id = LIFF_CHANNEL_ID`, then applies the same allowlist as
+inbound messages (owner + approved family members; dynamic row
+decides, env list otherwise). Everyone else gets 403.
+
+Configuration (plain vars in `wrangler.jsonc`, not secrets):
+
+- `LIFF_ID` — the LIFF app ID (`2013120410-gE8ARJg0`). Used to init
+  the LIFF SDK on the page and, when set, to make the rich menu's
+  買い物リスト area a URI action to `https://liff.line.me/<LIFF_ID>`
+  (re-run `setup_line_rich_menu` after changing it; unset keeps the
+  message action).
+- `LIFF_CHANNEL_ID` — the LINE Login channel ID (`2013120410`,
+  channel 「Museミニアプリ」, same provider as the Messaging API
+  channel, scopes `openid` + `profile`). Unset closes the API
+  (fail-closed) while the page still renders a 準備中 notice.
+
+The LINE Login channel must live under the same provider as the
+Messaging API channel, or user IDs will not match the allowlist.
+
 ## LINE commands (owner only)
 
 Answered through the free Reply API, never forwarded to Muse. The owner

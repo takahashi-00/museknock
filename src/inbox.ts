@@ -12,6 +12,7 @@ import {
   composeLineMessages,
   locationMessages,
   textMessages,
+  validLiffId,
   type LineCard,
   type LineLocation,
   type LineMessage,
@@ -38,6 +39,12 @@ export type MuseBindings = MuseDeviceBindings & {
   LINE_PROACTIVE_USER?: string
   LINE_GROUP_MENTION_ONLY?: string
   LINE_OWNER_USER_ID?: string
+  // LIFF mini app (family shopping list). LIFF_ID is the public LIFF app
+  // ID (used for the page and the rich-menu URI action); LIFF_CHANNEL_ID
+  // is the LINE Login channel ID used to verify ID tokens server-side.
+  // Both unset until the channel/LIFF app exist; the API fails closed.
+  LIFF_ID?: string
+  LIFF_CHANNEL_ID?: string
   DISCORD_CHANNEL_ID?: string
   DISCORD_BOT_TOKEN?: string
   BLUESKY_DID?: string
@@ -1173,6 +1180,9 @@ export class Inbox extends DurableObject<MuseBindings> {
       ['家族へ連絡', '家族へ連絡したい'],
       ['ヘルプ', '/help'],
     ]
+    // When the LIFF mini app exists (LIFF_ID set), the shopping-list
+    // area opens it directly; otherwise it sends the usual message.
+    const liffId = validLiffId(this.env.LIFF_ID)
     const areas = labels.map(([label, text], index) => ({
       bounds: {
         x: (index % 3) * 833 + (index % 3 === 2 ? 1 : 0),
@@ -1180,7 +1190,10 @@ export class Inbox extends DurableObject<MuseBindings> {
         width: index % 3 === 1 ? 834 : 833,
         height: 843,
       },
-      action: { type: 'message', label, text },
+      action:
+        index === 0 && liffId
+          ? { type: 'uri', label, uri: `https://liff.line.me/${liffId}` }
+          : { type: 'message', label, text },
     }))
     let richMenuId: string
     try {
@@ -1263,7 +1276,46 @@ export class Inbox extends DurableObject<MuseBindings> {
       linkedUsers: linked,
       ownerLinked,
       defaultMenu: false,
+      shoppingListAction: liffId ? 'liff' : 'message',
     } as const
+  }
+
+  // LIFF mini app authorization: the owner and approved family members
+  // only. A dynamic allowlist row decides; without one, the
+  // LINE_ALLOWED_USER_IDS environment list applies (same rule as
+  // inbound LINE messages). Fail-closed for everyone else.
+  liffUserAllowed(userId: string): { allowed: boolean; displayName: string | null } {
+    const dynamic = this.queue.listLineDynamicUsers().find((user) => user.userId === userId)
+    if (userId === lineOwnerId(this.env)) {
+      return { allowed: true, displayName: dynamic?.displayName ?? null }
+    }
+    if (dynamic) return { allowed: dynamic.allowed === 1, displayName: dynamic.displayName }
+    const envAllowed = (this.env.LINE_ALLOWED_USER_IDS ?? '')
+      .split(',')
+      .map((id) => id.trim())
+      .filter(Boolean)
+      .includes(userId)
+    return { allowed: envAllowed, displayName: null }
+  }
+
+  listShoppingItems() {
+    return this.queue.listShoppingItems()
+  }
+
+  addShoppingItem(name: string, addedBy: string, addedByName: string | null) {
+    return this.queue.addShoppingItem(crypto.randomUUID(), name, addedBy, addedByName)
+  }
+
+  updateShoppingItem(id: string, patch: { name?: string; checked?: boolean }) {
+    return this.queue.updateShoppingItem(id, patch)
+  }
+
+  deleteShoppingItem(id: string) {
+    return this.queue.deleteShoppingItem(id)
+  }
+
+  clearCheckedShoppingItems() {
+    return this.queue.clearCheckedShoppingItems()
   }
 
   breakerStatus() {

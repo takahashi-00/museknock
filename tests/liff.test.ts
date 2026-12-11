@@ -1,0 +1,178 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { Response } from 'miniflare'
+import { validLiffId } from '../src/line-messages.ts'
+import { connect } from './mcp-client.ts'
+import { startConfiguredWorker } from './worker.ts'
+
+const secrets = {
+  LINE_CHANNEL_SECRET: 'line-secret-test',
+  LINE_CHANNEL_ACCESS_TOKEN: 'line-access-token-test',
+  LINE_ALLOWED_USER_IDS: 'U1',
+  LINE_ALLOWED_GROUP_IDS: 'G1',
+  MCP_REPLY_TOKEN: 'MCP_REPLY_TOKEN-test',
+  LIFF_ID: '1234567890-AbCdEfGh',
+  LIFF_CHANNEL_ID: '1234567890',
+}
+
+type LineCall = { url: string; method: string; body: Record<string, unknown> }
+
+// ID tokens the fake verify endpoint accepts: token -> LINE user ID.
+const idTokens: Record<string, string> = {
+  'owner-token': 'U1',
+  'stranger-token': 'U9',
+}
+
+function lineOutbound(calls: LineCall[]) {
+  return async (request: Request) => {
+    const url = new URL(request.url)
+    if (url.hostname !== 'api.line.me' && url.hostname !== 'api-data.line.me') {
+      return new Response(null, { status: 503 })
+    }
+    if (url.pathname === '/oauth2/v2.1/verify') {
+      const form = new URLSearchParams(await request.text())
+      const sub = idTokens[form.get('id_token') ?? '']
+      if (!sub || form.get('client_id') !== secrets.LIFF_CHANNEL_ID) {
+        return Response.json({ error: 'invalid_request' }, { status: 400 })
+      }
+      return Response.json({ sub, name: sub === 'U1' ? 'おとうさん' : '他人' })
+    }
+    if (url.pathname === '/v2/bot/richmenu/list') {
+      return Response.json({ richmenus: [] })
+    }
+    const text = await request.text()
+    let body: Record<string, unknown> = {}
+    try {
+      body = text ? JSON.parse(text) : {}
+    } catch {
+      body = { rawBytes: text.length }
+    }
+    calls.push({ url: url.pathname, method: request.method, body })
+    if (url.pathname === '/v2/bot/richmenu' && request.method === 'POST') {
+      return Response.json({ richMenuId: 'menu-1' })
+    }
+    return Response.json({})
+  }
+}
+
+const auth = (token: string) => ({ Authorization: `Bearer ${token}` })
+
+test('validLiffId accepts LIFF IDs and rejects anything else', () => {
+  assert.equal(validLiffId('1234567890-AbCdEfGh'), '1234567890-AbCdEfGh')
+  assert.equal(validLiffId(' 1234567890-AbCdEfGh '), '1234567890-AbCdEfGh')
+  assert.equal(validLiffId(undefined), undefined)
+  assert.equal(validLiffId(''), undefined)
+  assert.equal(validLiffId('";alert(1);//'), undefined)
+  assert.equal(validLiffId('https://example.com'), undefined)
+})
+
+test('LIFF page renders and the shopping API is allowlist-only', async (t) => {
+  const calls: LineCall[] = []
+  const worker = await startConfiguredWorker(lineOutbound(calls), secrets)
+  t.after(() => worker.close())
+
+  const page = await fetch(new URL('/liff/', worker.url))
+  assert.equal(page.status, 200)
+  const html = await page.text()
+  assert.match(html, /家族買い物リスト/)
+  assert.match(html, /static\.line-scdn\.net\/liff\/edge\/2\/sdk\.js/)
+  assert.match(html, /1234567890-AbCdEfGh/)
+
+  // No token and a non-allowlisted user are both refused.
+  assert.equal((await fetch(new URL('/liff/api/items', worker.url))).status, 403)
+  assert.equal(
+    (await fetch(new URL('/liff/api/items', worker.url), { headers: auth('stranger-token') }))
+      .status,
+    403,
+  )
+  assert.equal(
+    (await fetch(new URL('/liff/api/items', worker.url), { headers: auth('bogus') })).status,
+    403,
+  )
+
+  // Owner: add, list, check, clear-checked, delete.
+  const added = await fetch(new URL('/liff/api/items', worker.url), {
+    method: 'POST',
+    headers: { ...auth('owner-token'), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: '牛乳' }),
+  })
+  assert.equal(added.status, 201)
+  const { item } = (await added.json()) as { item: { id: string; addedByName: string } }
+  assert.equal(item.addedByName, 'おとうさん')
+
+  const empty = await fetch(new URL('/liff/api/items', worker.url), {
+    method: 'POST',
+    headers: { ...auth('owner-token'), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: '  ' }),
+  })
+  assert.equal(empty.status, 400)
+
+  const listed = await fetch(new URL('/liff/api/items', worker.url), {
+    headers: auth('owner-token'),
+  })
+  const listBody = (await listed.json()) as {
+    items: { id: string; name: string; checked: number }[]
+    user: { displayName: string }
+  }
+  assert.equal(listBody.items.length, 1)
+  assert.equal(listBody.items[0].name, '牛乳')
+  assert.equal(listBody.user.displayName, 'おとうさん')
+
+  const checked = await fetch(new URL(`/liff/api/items/${item.id}`, worker.url), {
+    method: 'PATCH',
+    headers: { ...auth('owner-token'), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ checked: true }),
+  })
+  assert.equal(checked.status, 200)
+  assert.equal(((await checked.json()) as { item: { checked: number } }).item.checked, 1)
+
+  const cleared = await fetch(new URL('/liff/api/items/clear-checked', worker.url), {
+    method: 'POST',
+    headers: auth('owner-token'),
+  })
+  assert.equal(((await cleared.json()) as { cleared: number }).cleared, 1)
+
+  const missing = await fetch(new URL(`/liff/api/items/${item.id}`, worker.url), {
+    method: 'DELETE',
+    headers: auth('owner-token'),
+  })
+  assert.equal(missing.status, 404)
+})
+
+test('LIFF API fails closed before the channel is configured', async (t) => {
+  const calls: LineCall[] = []
+  const { LIFF_ID: _id, LIFF_CHANNEL_ID: _channel, ...withoutLiff } = secrets
+  const worker = await startConfiguredWorker(lineOutbound(calls), withoutLiff)
+  t.after(() => worker.close())
+
+  // The page still renders (so the endpoint URL can be registered),
+  // but the API refuses everyone.
+  const page = await fetch(new URL('/liff/', worker.url))
+  assert.equal(page.status, 200)
+  assert.match(await page.text(), /準備中/)
+  const api = await fetch(new URL('/liff/api/items', worker.url), {
+    headers: auth('owner-token'),
+  })
+  assert.equal(api.status, 403)
+})
+
+test('rich menu shopping area opens the LIFF app when LIFF_ID is set', async (t) => {
+  const calls: LineCall[] = []
+  const worker = await startConfiguredWorker(lineOutbound(calls), secrets)
+  t.after(() => worker.close())
+  const admin = await connect(new URL('/mcp', worker.url), 'MCP_ADMIN_TOKEN-test')
+  t.after(() => admin.close())
+
+  const setup = await admin.callTool({ name: 'setup_line_rich_menu', arguments: {} })
+  assert.equal(setup.isError, undefined)
+  const body = setup.structuredContent as { shoppingListAction: string }
+  assert.equal(body.shoppingListAction, 'liff')
+  const created = calls.find((call) => call.url === '/v2/bot/richmenu' && call.method === 'POST')
+  const areas = created?.body.areas as { action: Record<string, unknown> }[]
+  assert.deepEqual(areas[0].action, {
+    type: 'uri',
+    label: '買い物リスト',
+    uri: 'https://liff.line.me/1234567890-AbCdEfGh',
+  })
+  assert.equal(areas[1].action.type, 'message')
+})

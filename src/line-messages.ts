@@ -4,6 +4,16 @@
 
 export type LineMessage = Record<string, unknown>
 
+// LIFF app IDs look like "1234567890-AbCdEfGh". Anything else is treated
+// as unconfigured so a stray env value can never break the page or the
+// rich menu.
+const liffIdPattern = /^[0-9]+-[A-Za-z0-9_-]+$/
+
+export function validLiffId(value: string | undefined): string | undefined {
+  const trimmed = value?.trim()
+  return trimmed && liffIdPattern.test(trimmed) ? trimmed : undefined
+}
+
 export type LineCardButton = { label: string; text?: string; url?: string }
 export type LineCard = {
   title: string

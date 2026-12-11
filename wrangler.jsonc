@@ -9,5 +9,9 @@
     "bindings": [{ "name": "INBOX", "class_name": "Inbox" }]
   },
   "ai": { "binding": "AI" },
+  "vars": {
+    "LIFF_ID": "2013120410-gE8ARJg0",
+    "LIFF_CHANNEL_ID": "2013120410"
+  },
   "exports": { "Inbox": { "type": "durable-object", "storage": "sqlite" } }
 }

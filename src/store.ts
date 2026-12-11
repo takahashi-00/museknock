@@ -57,6 +57,18 @@ export type LineSendClaim =
   | { state: 'in_progress' }
   | { state: 'limit_reached'; month: string; count: number }
 
+// One shared family shopping list, edited from the LIFF mini app.
+export type ShoppingItem = {
+  id: string
+  name: string
+  addedBy: string
+  addedByName: string | null
+  checked: number
+  createdAt: number
+  updatedAt: number
+  checkedAt: number | null
+}
+
 const minute = 60_000
 const ingressPerMinute = 10
 const deliveriesPerMinute = 3
@@ -236,6 +248,16 @@ export class DeliveryQueue {
         id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
         richMenuId TEXT NOT NULL,
         updatedAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS line_shopping_items (
+        id TEXT NOT NULL PRIMARY KEY,
+        name TEXT NOT NULL,
+        addedBy TEXT NOT NULL,
+        addedByName TEXT,
+        checked INTEGER NOT NULL DEFAULT 0,
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL,
+        checkedAt INTEGER
       );
     `)
     // Columns added after the first deployment; ignore "already exists".
@@ -862,6 +884,99 @@ export class DeliveryQueue {
          updatedAt = excluded.updatedAt`,
       richMenuId, Date.now(),
     )
+  }
+
+  // Family shopping list (LIFF mini app). Unchecked items first, then
+  // checked ones; each group in creation order.
+  listShoppingItems(): ShoppingItem[] {
+    return this.sql
+      .exec<ShoppingItem>(
+        `SELECT id, name, addedBy, addedByName, checked, createdAt, updatedAt, checkedAt
+         FROM line_shopping_items ORDER BY checked, createdAt, id`,
+      )
+      .toArray()
+  }
+
+  addShoppingItem(
+    id: string,
+    name: string,
+    addedBy: string,
+    addedByName: string | null,
+  ): ShoppingItem | undefined {
+    return this.storage.transactionSync(() => {
+      const count = this.sql
+        .exec<{ n: number }>('SELECT COUNT(*) AS n FROM line_shopping_items')
+        .toArray()[0].n
+      if (count >= 500) return undefined
+      const now = Date.now()
+      this.sql.exec(
+        `INSERT INTO line_shopping_items
+           (id, name, addedBy, addedByName, checked, createdAt, updatedAt, checkedAt)
+         VALUES (?, ?, ?, ?, 0, ?, ?, NULL)`,
+        id, name, addedBy, addedByName, now, now,
+      )
+      return this.sql
+        .exec<ShoppingItem>(
+          `SELECT id, name, addedBy, addedByName, checked, createdAt, updatedAt, checkedAt
+           FROM line_shopping_items WHERE id = ?`,
+          id,
+        )
+        .toArray()[0]
+    })
+  }
+
+  updateShoppingItem(
+    id: string,
+    patch: { name?: string; checked?: boolean },
+  ): ShoppingItem | undefined {
+    return this.storage.transactionSync(() => {
+      const existing = this.sql
+        .exec<ShoppingItem>(
+          `SELECT id, name, addedBy, addedByName, checked, createdAt, updatedAt, checkedAt
+           FROM line_shopping_items WHERE id = ?`,
+          id,
+        )
+        .toArray()[0]
+      if (!existing) return undefined
+      const now = Date.now()
+      const checked = patch.checked === undefined ? existing.checked : patch.checked ? 1 : 0
+      this.sql.exec(
+        `UPDATE line_shopping_items
+         SET name = ?, checked = ?, updatedAt = ?, checkedAt = ?
+         WHERE id = ?`,
+        patch.name ?? existing.name,
+        checked,
+        now,
+        checked ? (existing.checked ? existing.checkedAt : now) : null,
+        id,
+      )
+      return this.sql
+        .exec<ShoppingItem>(
+          `SELECT id, name, addedBy, addedByName, checked, createdAt, updatedAt, checkedAt
+           FROM line_shopping_items WHERE id = ?`,
+          id,
+        )
+        .toArray()[0]
+    })
+  }
+
+  deleteShoppingItem(id: string): boolean {
+    const existing = this.sql
+      .exec<{ id: string }>('SELECT id FROM line_shopping_items WHERE id = ?', id)
+      .toArray()[0]
+    if (!existing) return false
+    this.sql.exec('DELETE FROM line_shopping_items WHERE id = ?', id)
+    return true
+  }
+
+  clearCheckedShoppingItems(): number {
+    return this.storage.transactionSync(() => {
+      const count = this.sql
+        .exec<{ n: number }>('SELECT COUNT(*) AS n FROM line_shopping_items WHERE checked = 1')
+        .toArray()[0].n
+      this.sql.exec('DELETE FROM line_shopping_items WHERE checked = 1')
+      return count
+    })
   }
 
   // Per-scope side chat routing set by the owner's /chat LINE command.
