@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
 import { test } from 'node:test'
 import { Response } from 'miniflare'
-import { composeLineMessages, splitLineText } from '../src/line-messages.ts'
+import { cardMessages, composeLineMessages, splitLineText } from '../src/line-messages.ts'
 import { connect } from './mcp-client.ts'
 import { startConfiguredWorker } from './worker.ts'
 
@@ -104,6 +104,25 @@ test('line message composition splits, renders line-ui, and survives bad blocks'
   const broken = composeLineMessages('```line-ui\n{not json}\n```')
   assert.equal(broken.messages.length, 1)
   assert.match(String(broken.messages[0].text), /not json/)
+
+  // Card buttons: data becomes a silent postback action, url wins over it.
+  const cards = cardMessages([
+    {
+      title: '買い物リストの使い方',
+      buttons: [
+        { label: 'リストを見る', data: 'shopping-list:show' },
+        { label: 'アプリを開く', url: 'https://liff.line.me/1234567890-AbCdEfGh' },
+      ],
+    },
+  ])
+  const footer = (cards[0].contents as { footer: { contents: { action: Record<string, unknown> }[] } })
+    .footer
+  assert.deepEqual(footer.contents[0].action, {
+    type: 'postback',
+    label: 'リストを見る',
+    data: 'shopping-list:show',
+  })
+  assert.equal(footer.contents[1].action.type, 'uri')
 })
 
 test('1:1 message starts loading and a fast reply uses the free Reply API', async (t) => {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import { test } from 'node:test'
 import { Response } from 'miniflare'
 import { validLiffId } from '../src/line-messages.ts'
@@ -20,6 +21,7 @@ type LineCall = { url: string; method: string; body: Record<string, unknown> }
 // ID tokens the fake verify endpoint accepts: token -> LINE user ID.
 const idTokens: Record<string, string> = {
   'owner-token': 'U1',
+  'family-token': 'U3',
   'stranger-token': 'U9',
 }
 
@@ -175,4 +177,107 @@ test('rich menu shopping area opens the LIFF app when LIFF_ID is set', async (t)
     uri: 'https://liff.line.me/1234567890-AbCdEfGh',
   })
   assert.equal(areas[1].action.type, 'message')
+})
+
+function postLine(url: URL, events: unknown[]) {
+  const body = JSON.stringify({ events })
+  const digest = createHmac('sha256', secrets.LINE_CHANNEL_SECRET).update(body).digest('base64')
+  return fetch(new URL('/v1/hooks/line', url), {
+    method: 'POST',
+    body,
+    headers: { 'Content-Type': 'application/json', 'X-Line-Signature': digest },
+  })
+}
+
+function shoppingTextEvent(
+  key: string,
+  text: string,
+  source: Record<string, unknown> = { type: 'user', userId: 'U1' },
+) {
+  return {
+    type: 'message',
+    webhookEventId: key,
+    timestamp: Date.now(),
+    replyToken: `token-${key}`,
+    source,
+    message: { id: `m-${key}`, type: 'text', text },
+  }
+}
+
+function replyTexts(calls: LineCall[]): string[] {
+  return calls
+    .filter((call) => call.url === '/v2/bot/message/reply')
+    .map((call) => (call.body.messages as { text: string }[])[0].text)
+}
+
+test('shopping list is answered in the talk by text and postback, never forwarded', async (t) => {
+  const calls: LineCall[] = []
+  const worker = await startConfiguredWorker(lineOutbound(calls), secrets)
+  t.after(() => worker.close())
+
+  // Empty list first.
+  assert.equal((await postLine(worker.url, [shoppingTextEvent('S1', '買い物リスト')])).status, 200)
+  assert.match(replyTexts(calls)[0], /買い物リストは空です/)
+  assert.match(replyTexts(calls)[0], /https:\/\/liff\.line\.me\/1234567890-AbCdEfGh/)
+
+  // Seed two items through the LIFF API and check one off.
+  const add = async (name: string) => {
+    const response = await fetch(new URL('/liff/api/items', worker.url), {
+      method: 'POST',
+      headers: { ...auth('owner-token'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    })
+    assert.equal(response.status, 201)
+    return ((await response.json()) as { item: { id: string } }).item.id
+  }
+  await add('牛乳')
+  const eggId = await add('卵')
+  const check = await fetch(new URL(`/liff/api/items/${eggId}`, worker.url), {
+    method: 'PATCH',
+    headers: { ...auth('owner-token'), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ checked: true }),
+  })
+  assert.equal(check.status, 200)
+
+  // /list in the 1:1 talk: unchecked with the adder's name, checked as a count.
+  assert.equal((await postLine(worker.url, [shoppingTextEvent('S2', '/list')])).status, 200)
+  const listReply = replyTexts(calls)[1]
+  assert.match(listReply, /買い物リスト（未購入 1件）/)
+  assert.match(listReply, /・牛乳（おとうさん）/)
+  assert.doesNotMatch(listReply, /・卵/)
+  assert.match(listReply, /購入済み: 1件/)
+
+  // Card button postback in the allowed group answers the same way.
+  const postback = {
+    type: 'postback',
+    webhookEventId: 'S3',
+    timestamp: Date.now(),
+    replyToken: 'token-S3',
+    source: { type: 'group', groupId: 'G1', userId: 'U1' },
+    postback: { data: 'shopping-list:show' },
+  }
+  assert.equal((await postLine(worker.url, [postback])).status, 200)
+  assert.match(replyTexts(calls)[2], /・牛乳（おとうさん）/)
+
+  // A family member whose first group message is 「買い物リスト」 is
+  // auto-approved and answered, and can then use the LIFF API.
+  const family = shoppingTextEvent('S4', '買い物リスト', {
+    type: 'group',
+    groupId: 'G1',
+    userId: 'U3',
+  })
+  assert.equal((await postLine(worker.url, [family])).status, 200)
+  assert.match(replyTexts(calls)[3], /・牛乳（おとうさん）/)
+  const familyList = await fetch(new URL('/liff/api/items', worker.url), {
+    headers: auth('family-token'),
+  })
+  assert.equal(familyList.status, 200)
+
+  // A stranger in the 1:1 talk gets nothing.
+  const stranger = shoppingTextEvent('S5', '買い物リスト', { type: 'user', userId: 'U9' })
+  assert.equal((await postLine(worker.url, [stranger])).status, 200)
+  assert.equal(replyTexts(calls).length, 4)
+
+  // None of these reached Muse.
+  assert.equal((await worker.storedEvents()).length, 0)
 })

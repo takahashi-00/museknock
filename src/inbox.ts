@@ -19,7 +19,12 @@ import {
   type LineQuickReply,
 } from './line-messages.ts'
 import { lineRichMenuImageBase64 } from './line-rich-menu-image.ts'
-import { isLineCommand, lineOwnerId } from './providers/line.ts'
+import {
+  isLineCommand,
+  isShoppingListRequest,
+  lineOwnerId,
+  shoppingListPostbackData,
+} from './providers/line.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
@@ -413,6 +418,7 @@ export class Inbox extends DurableObject<MuseBindings> {
           source?: { type?: string; userId?: string; groupId?: string }
           timestamp?: number
           message?: { type?: string; text?: string }
+          postback?: { data?: string }
         }
       | undefined
     if (event.source === 'line') {
@@ -425,6 +431,27 @@ export class Inbox extends DurableObject<MuseBindings> {
     if (lineEvent && lineEvent.source?.userId === lineOwnerId(this.env) &&
         isLineCommand(lineEvent.message?.text)) {
       return this.handleLineCommand(event, lineEvent)
+    }
+    // Shopping-list display in the talk: 「買い物リスト」/「/list」 or the
+    // card button postback from an allowlisted user (1:1, or an allowed
+    // group) is answered by the Worker through the free Reply API and
+    // never forwarded to Muse. The provider has already run the
+    // allowlist (including group auto-approval, so a family member
+    // whose first group message is 「買い物リスト」 is approved first
+    // and answered here); re-check anyway so capture-mode forwarding
+    // can never leak the list to a stranger.
+    if (
+      lineEvent &&
+      (isShoppingListRequest(lineEvent.message?.text) ||
+        lineEvent.postback?.data === shoppingListPostbackData) &&
+      lineEvent.source?.userId &&
+      this.liffUserAllowed(lineEvent.source.userId).allowed &&
+      (lineEvent.source.type === 'user' ||
+        (lineEvent.source.type === 'group' &&
+          !!lineEvent.source.groupId &&
+          this.lineGroupAllowed(lineEvent.source.groupId)))
+    ) {
+      return this.handleShoppingListRequest(event)
     }
     if (lineEvent) {
       const scope =
@@ -470,6 +497,64 @@ export class Inbox extends DurableObject<MuseBindings> {
   // Dynamic group allowlist lookup for the LINE provider.
   lineGroupDynamic(groupId: string): boolean | undefined {
     return this.queue.lineGroupDynamic(groupId)
+  }
+
+  // Group allowlist with the environment fallback (same rule the
+  // provider applies): a stored dynamic decision wins.
+  private lineGroupAllowed(groupId: string): boolean {
+    const dynamic = this.queue.lineGroupDynamic(groupId)
+    if (dynamic !== undefined) return dynamic
+    return (this.env.LINE_ALLOWED_GROUP_IDS ?? '')
+      .split(',')
+      .map((id) => id.trim())
+      .filter(Boolean)
+      .includes(groupId)
+  }
+
+  // Answer a shopping-list request in the talk through the free Reply
+  // API: unchecked items with who added them, checked ones as a count,
+  // and the LIFF mini-app URL for editing. Runs at most once per
+  // webhook event; never consumes push quota.
+  private async handleShoppingListRequest(event: HookEvent) {
+    const receipt = { id: crypto.randomUUID(), state: 'sent', duplicate: false } as const
+    if (!this.queue.claimLineCommand(event.key)) return receipt
+    const items = this.queue.listShoppingItems()
+    const unchecked = items.filter((item) => !item.checked)
+    const checkedCount = items.length - unchecked.length
+    const lines: string[] = []
+    if (!items.length) {
+      lines.push('買い物リストは空です')
+    } else {
+      lines.push(`買い物リスト（未購入 ${unchecked.length}件）`)
+      for (const item of unchecked) {
+        lines.push(
+          item.addedByName ? `・${item.name}（${item.addedByName}）` : `・${item.name}`,
+        )
+      }
+      if (checkedCount) lines.push(`購入済み: ${checkedCount}件`)
+    }
+    const liffId = validLiffId(this.env.LIFF_ID)
+    if (liffId) lines.push(`追加やチェックはこちら: https://liff.line.me/${liffId}`)
+    const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
+    if (token && event.lineReplyToken) {
+      try {
+        await fetch('https://api.line.me/v2/bot/message/reply', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            replyToken: event.lineReplyToken,
+            messages: textMessages(lines.join('\n')),
+          }),
+          signal: AbortSignal.timeout(5000),
+        })
+      } catch {
+        // Best-effort like command replies; the list stays in the app.
+      }
+    }
+    return receipt
   }
 
   // Dynamic user allowlist lookup / pending-user recording for the LINE
@@ -533,6 +618,7 @@ export class Inbox extends DurableObject<MuseBindings> {
         '/pending-users … 承認待ちの家族メンバー一覧',
         '/approve-user <番号> … 家族メンバーを承認（リッチメニューも付与）',
         '/disallow-user <番号> … 承認済みメンバーを停止',
+        '「買い物リスト」または /list … 買い物リストの中身を表示（家族も使えます）',
       ].join('\n')
     } else if (command === '/allow-group' || command === '/disallow-group') {
       if (!inGroup) {

@@ -38,7 +38,9 @@ and the group recipient charge.
 - **Postbacks**: postback events (including datetimepicker results in
   `postback.params`) forward like messages, with the same allowlist and
   reply-token handling. Tapping a postback/datetimepicker quick reply
-  stays silent in the talk.
+  stays silent in the talk. Exception: postback data
+  `shopping-list:show` is answered by the Worker itself (see
+  "Shopping list in the talk" below) and never forwarded.
 - **Group sender names**: group events carry `senderName` from the Group
   Member Profile API (shortened ID fallback).
 - **Group reaction mode**: by default every post from an allowlisted
@@ -153,6 +155,20 @@ Configuration (plain vars in `wrangler.jsonc`, not secrets):
 
 The LINE Login channel must live under the same provider as the
 Messaging API channel, or user IDs will not match the allowlist.
+
+### Shopping list in the talk (no app needed)
+
+An allowlisted user can see the list without opening the mini app:
+sending exactly 「買い物リスト」 (or 「買い物リストを見せて」 / `/list`)
+in the 1:1 talk or an allowed group, or tapping a card button with
+postback data `shopping-list:show`, makes the Worker reply directly
+through the free Reply API — unchecked items with who added them,
+checked ones as a count, and the LIFF URL for editing — without
+forwarding anything to Muse. Card buttons support this via the
+`data` field on `send_line_cards` buttons (silent postback; `url`
+takes precedence). A family member whose first group message (or
+first tap on the 「リストを見る」 button) is this request is
+auto-approved first, then answered, same as any group speech.
 
 ## LINE commands (owner only)
 

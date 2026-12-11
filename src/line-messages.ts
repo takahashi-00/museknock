@@ -14,7 +14,15 @@ export function validLiffId(value: string | undefined): string | undefined {
   return trimmed && liffIdPattern.test(trimmed) ? trimmed : undefined
 }
 
-export type LineCardButton = { label: string; text?: string; url?: string }
+// Card button: url opens a link, data sends a silent postback event,
+// otherwise text is sent back as a user message. Precedence in that order.
+export type LineCardButton = {
+  label: string
+  text?: string
+  url?: string
+  data?: string
+  displayText?: string
+}
 export type LineCard = {
   title: string
   text?: string
@@ -175,11 +183,20 @@ function flexBubble(card: LineCard): LineMessage {
         height: 'sm',
         action: button.url
           ? { type: 'uri', label: button.label.slice(0, 40), uri: button.url }
-          : {
-              type: 'message',
-              label: button.label.slice(0, 40),
-              text: (button.text ?? button.label).slice(0, 300),
-            },
+          : button.data
+            ? {
+                type: 'postback',
+                label: button.label.slice(0, 40),
+                data: button.data.slice(0, 300),
+                ...(button.displayText
+                  ? { displayText: button.displayText.slice(0, 300) }
+                  : {}),
+              }
+            : {
+                type: 'message',
+                label: button.label.slice(0, 40),
+                text: (button.text ?? button.label).slice(0, 300),
+              },
       })),
     }
   }
@@ -234,7 +251,10 @@ function parseCards(value: unknown): LineCard[] | null {
         if (!isRecord(raw) || typeof raw.label !== 'string' || !raw.label.trim()) return null
         const button: LineCardButton = { label: raw.label }
         if (typeof raw.url === 'string' && raw.url.startsWith('https://')) button.url = raw.url
-        else if (typeof raw.text === 'string') button.text = raw.text
+        else if (typeof raw.data === 'string' && raw.data) {
+          button.data = raw.data
+          if (typeof raw.displayText === 'string') button.displayText = raw.displayText
+        } else if (typeof raw.text === 'string') button.text = raw.text
         buttons.push(button)
       }
       if (buttons.length) card.buttons = buttons

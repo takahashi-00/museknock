@@ -314,7 +314,7 @@ export async function handleMcp(
       'send_line_cards',
       {
         description:
-          'Send proactive LINE Flex Message cards (carousel when more than one) to a pre-configured destination: the allowlisted family group or the owner (1:1). Each card has a title, optional text lines, an optional https image, and up to 4 buttons (message buttons send their text back as a user message; url buttons open an https link). ' +
+          'Send proactive LINE Flex Message cards (carousel when more than one) to a pre-configured destination: the allowlisted family group or the owner (1:1). Each card has a title, optional text lines, an optional https image, and up to 4 buttons (message buttons send their text back as a user message; url buttons open an https link; data buttons send a silent postback — data "shopping-list:show" makes the Worker reply with the current shopping list in the talk). ' +
           proactiveNote,
         inputSchema: {
           sendId: sendIdSchema,
@@ -332,7 +332,11 @@ export async function handleMcp(
                       text: z.string().max(300).optional()
                         .describe('Text sent as a user message when tapped. Defaults to the label.'),
                       url: z.string().url().startsWith('https://').optional()
-                        .describe('https link opened when tapped; takes precedence over text.'),
+                        .describe('https link opened when tapped; takes precedence over data and text.'),
+                      data: z.string().min(1).max(300).optional()
+                        .describe('Postback data sent silently when tapped; takes precedence over text. "shopping-list:show" replies with the shopping list.'),
+                      displayText: z.string().max(300).optional()
+                        .describe('Text shown in the talk for a data (postback) button tap.'),
                     }),
                   )
                   .max(4)

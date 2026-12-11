@@ -85,6 +85,19 @@ export function isLineCommand(text: string | undefined): boolean {
   return lineCommands.includes(head)
 }
 
+// Shopping-list display without opening the LIFF mini app: an allowlisted
+// user sending exactly 「買い物リスト」 (or /list) in the 1:1 talk or an
+// allowed group, or tapping a card button with this postback data, gets
+// the current list back through the free Reply API. The Inbox intercepts
+// these before delivery, so they never reach Muse.
+export const shoppingListPostbackData = 'shopping-list:show'
+
+export function isShoppingListRequest(text: string | undefined): boolean {
+  if (!text) return false
+  const trimmed = text.trim()
+  return trimmed === '買い物リスト' || trimmed === '買い物リストを見せて' || trimmed === '/list'
+}
+
 function idList(value: string | undefined): Set<string> {
   return new Set(
     (value ?? '')
@@ -370,13 +383,20 @@ export async function line(
       message!.type === 'text' && source?.userId !== undefined && source.userId === owner &&
       isLineCommand(message!.text)
 
+    const shoppingRequest =
+      (isPostback && event.postback!.data === shoppingListPostbackData) ||
+      (!isPostback && message!.type === 'text' && isShoppingListRequest(message!.text))
+
     // Auto-approval: a message from a non-allowlisted member of an
     // allowed group approves them immediately (unless the owner
     // stopped them before), so family members can use Muse and the
     // LIFF mini app with no approval step. The message itself then
-    // flows through the normal forwarding rules below.
+    // flows through the normal forwarding rules below. The shopping
+    // list card button counts too: tapping it in the allowed group is
+    // the same group-membership proof, so a family member who taps
+    // 「リストを見る」 before ever speaking is approved and answered.
     if (
-      !isPostback &&
+      (!isPostback || shoppingRequest) &&
       !senderAllowed &&
       source?.type === 'group' &&
       source.groupId &&
@@ -432,6 +452,7 @@ export async function line(
       ) {
         forward =
           isPostback ||
+          shoppingRequest ||
           message!.type !== 'text' ||
           !mentionOnly ||
           (message!.mention?.mentionees ?? []).some((mentionee) => mentionee.isSelf === true)
@@ -453,10 +474,15 @@ export async function line(
     if (source?.type === 'group' && captureGroups) forwarded.capture = true
 
     let lineImage: HookEvent['lineImage']
-    if (source?.type === 'user' && token && !command) {
+    // Shopping-list requests are answered by the Worker itself right
+    // away: no loading animation and no sender-name lookup needed.
+    if (source?.type === 'user' && token && !command && !shoppingRequest) {
       await startLoading(token, source.userId!)
     }
-    if (source?.type === 'group' && source.groupId && source.userId && token && !command) {
+    if (
+      source?.type === 'group' && source.groupId && source.userId && token &&
+      !command && !shoppingRequest
+    ) {
       forwarded.senderName = await groupDisplayName(token, source.groupId, source.userId)
     }
     if (!isPostback && message!.type === 'image') {
