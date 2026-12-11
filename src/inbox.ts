@@ -11,6 +11,7 @@ import {
   cardMessages,
   composeLineMessages,
   imageMessages,
+  videoMessages,
   locationMessages,
   textMessages,
   validLiffId,
@@ -1398,6 +1399,18 @@ export class Inbox extends DurableObject<MuseBindings> {
     quickReplies?: LineQuickReply[],
   ) {
     return this.sendLineProactive(sendId, destination, locationMessages(location, quickReplies))
+  }
+
+  async sendLineVideo(
+    sendId: string,
+    destination: 'group' | 'user',
+    videoUrl: string,
+    previewUrl: string,
+    quickReplies?: LineQuickReply[],
+  ) {
+    return this.sendLineProactive(
+      sendId, destination, videoMessages(videoUrl, previewUrl, quickReplies),
+    )
   }
 
   async sendLineImage(

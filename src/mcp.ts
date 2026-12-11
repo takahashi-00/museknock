@@ -24,6 +24,7 @@ type DeliveryControls = Pick<
   | 'sendLineCards'
   | 'sendLineLocation'
   | 'sendLineImage'
+  | 'sendLineVideo'
   | 'getLineQuota'
   | 'setupLineRichMenu'
 >
@@ -399,6 +400,29 @@ export async function handleMcp(
       async ({ sendId, destination, imageUrl, previewUrl, quickReplies }) =>
         lineSendOutcome(
           await inbox.sendLineImage(sendId, destination, imageUrl, previewUrl, quickReplies),
+        ),
+    )
+
+    server.registerTool(
+      'send_line_video',
+      {
+        description:
+          'Send a proactive LINE video message to a pre-configured destination: the allowlisted family group or the owner (1:1). videoUrl must be an https MP4 up to 200MB; previewUrl an https JPEG/PNG up to 1MB shown before playback. ' +
+          proactiveNote,
+        inputSchema: {
+          sendId: sendIdSchema,
+          destination: destinationSchema,
+          videoUrl: z.string().url().startsWith('https://')
+            .describe('https URL of the MP4 video (max 200MB).'),
+          previewUrl: z.string().url().startsWith('https://')
+            .describe('https URL of the preview image (JPEG/PNG, max 1MB).'),
+          quickReplies: quickRepliesSchema,
+        },
+        annotations: lineSendAnnotations,
+      },
+      async ({ sendId, destination, videoUrl, previewUrl, quickReplies }) =>
+        lineSendOutcome(
+          await inbox.sendLineVideo(sendId, destination, videoUrl, previewUrl, quickReplies),
         ),
     )
 

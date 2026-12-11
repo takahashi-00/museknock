@@ -236,6 +236,25 @@ export function imageMessages(
   )
 }
 
+// LINE video message: originalContentUrl is an https MP4 (max 200MB),
+// previewImageUrl an https JPEG/PNG (max 1MB) shown before playback.
+export function videoMessages(
+  videoUrl: string,
+  previewUrl: string,
+  quickReplies?: LineQuickReply[],
+): LineMessage[] {
+  return withQuickReply(
+    [
+      {
+        type: 'video',
+        originalContentUrl: videoUrl,
+        previewImageUrl: previewUrl,
+      },
+    ],
+    quickReplies,
+  )
+}
+
 export function locationMessages(location: LineLocation, quickReplies?: LineQuickReply[]): LineMessage[] {
   return withQuickReply(
     [
