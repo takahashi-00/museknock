@@ -23,6 +23,7 @@ type DeliveryControls = Pick<
   | 'sendLineMessage'
   | 'sendLineCards'
   | 'sendLineLocation'
+  | 'sendLineImage'
   | 'getLineQuota'
   | 'setupLineRichMenu'
 >
@@ -375,6 +376,29 @@ export async function handleMcp(
           await inbox.sendLineLocation(
             sendId, destination, { title, address, latitude, longitude }, quickReplies,
           ),
+        ),
+    )
+
+    server.registerTool(
+      'send_line_image',
+      {
+        description:
+          'Send a proactive LINE image message to a pre-configured destination: the allowlisted family group or the owner (1:1). The image is shown at full aspect ratio in the talk (unlike a Flex card hero image, which is cropped). imageUrl must be an https JPEG/PNG up to 10MB; previewUrl an https JPEG/PNG up to 1MB. When previewUrl is omitted the original doubles as the preview, so it must then also be at most 1MB. ' +
+          proactiveNote,
+        inputSchema: {
+          sendId: sendIdSchema,
+          destination: destinationSchema,
+          imageUrl: z.string().url().startsWith('https://')
+            .describe('https URL of the original image (JPEG/PNG, max 10MB).'),
+          previewUrl: z.string().url().startsWith('https://').optional()
+            .describe('https URL of the preview image (JPEG/PNG, max 1MB). Defaults to imageUrl.'),
+          quickReplies: quickRepliesSchema,
+        },
+        annotations: lineSendAnnotations,
+      },
+      async ({ sendId, destination, imageUrl, previewUrl, quickReplies }) =>
+        lineSendOutcome(
+          await inbox.sendLineImage(sendId, destination, imageUrl, previewUrl, quickReplies),
         ),
     )
 

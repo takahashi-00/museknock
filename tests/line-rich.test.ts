@@ -298,6 +298,76 @@ test('proactive cards and location respect the destination toggle', async (t) =>
   assert.equal(calls.filter((call) => call.url === '/v2/bot/message/push').length, 1)
 })
 
+test('proactive image sends full-size, is idempotent, and respects the toggle', async (t) => {
+  const calls: LineCall[] = []
+  const worker = await startConfiguredWorker(lineOutbound(calls), {
+    ...secrets,
+    LINE_PROACTIVE_GROUP: '1',
+  })
+  t.after(() => worker.close())
+  const admin = await connect(new URL('/mcp', worker.url), 'MCP_ADMIN_TOKEN-test')
+  t.after(() => admin.close())
+
+  const image = await admin.callTool({
+    name: 'send_line_image',
+    arguments: {
+      sendId: '123e4567-e89b-42d3-a456-426614174020',
+      destination: 'group',
+      imageUrl: 'https://example.com/guide.jpg',
+      previewUrl: 'https://example.com/guide-preview.jpg',
+    },
+  })
+  assert.equal(image.isError, undefined)
+  const pushes = () => calls.filter((call) => call.url === '/v2/bot/message/push')
+  assert.equal(pushes().length, 1)
+  assert.equal(pushes()[0].body.to, 'G1')
+  assert.deepEqual((pushes()[0].body.messages as Record<string, unknown>[])[0], {
+    type: 'image',
+    originalContentUrl: 'https://example.com/guide.jpg',
+    previewImageUrl: 'https://example.com/guide-preview.jpg',
+  })
+
+  // Same send ID again: already delivered, no second push.
+  const again = await admin.callTool({
+    name: 'send_line_image',
+    arguments: {
+      sendId: '123e4567-e89b-42d3-a456-426614174020',
+      destination: 'group',
+      imageUrl: 'https://example.com/guide.jpg',
+      previewUrl: 'https://example.com/guide-preview.jpg',
+    },
+  })
+  assert.equal(again.isError, true)
+  assert.equal(pushes().length, 1)
+
+  // 1:1 proactive toggle is off: refuses without any LINE call.
+  const userImage = await admin.callTool({
+    name: 'send_line_image',
+    arguments: {
+      sendId: '123e4567-e89b-42d3-a456-426614174021',
+      destination: 'user',
+      imageUrl: 'https://example.com/guide.jpg',
+    },
+  })
+  assert.equal(userImage.isError, true)
+  assert.equal(pushes().length, 1)
+
+  // The reply role cannot see or call the image tool.
+  const reply = await connect(new URL('/mcp', worker.url), 'MCP_REPLY_TOKEN-test')
+  t.after(() => reply.close())
+  assert.deepEqual((await reply.listTools()).tools.map((tool) => tool.name), ['reply_to_line'])
+  const replyImage = await reply.callTool({
+    name: 'send_line_image',
+    arguments: {
+      sendId: '123e4567-e89b-42d3-a456-426614174022',
+      destination: 'group',
+      imageUrl: 'https://example.com/guide.jpg',
+    },
+  })
+  assert.equal(replyImage.isError, true)
+  assert.equal(pushes().length, 1)
+})
+
 test('/chat lists, switches, and routes later LINE messages', async (t) => {
   const calls: LineCall[] = []
   const worker = await startConfiguredWorker(lineOutbound(calls), secrets)
@@ -343,6 +413,18 @@ test('group push charges the member count and quota guard uses measured usage', 
     },
   })
   assert.equal(blocked.isError, true)
+  assert.equal(calls.filter((call) => call.url === '/v2/bot/message/push').length, 0)
+
+  // Image sends share the same cap.
+  const blockedImage = await admin.callTool({
+    name: 'send_line_image',
+    arguments: {
+      sendId: '123e4567-e89b-42d3-a456-426614174011',
+      destination: 'group',
+      imageUrl: 'https://example.com/guide.jpg',
+    },
+  })
+  assert.equal(blockedImage.isError, true)
   assert.equal(calls.filter((call) => call.url === '/v2/bot/message/push').length, 0)
 
   const quota = await admin.callTool({ name: 'get_line_quota', arguments: {} })

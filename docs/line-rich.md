@@ -106,6 +106,11 @@ and the group recipient charge.
 - `send_line_message` — text (with optional line-ui block / quick replies)
 - `send_line_cards` — Flex Message carousel
 - `send_line_location` — location card
+- `send_line_image` — image message at full aspect ratio
+  (`imageUrl` https JPEG/PNG ≤10MB, optional `previewUrl` ≤1MB;
+  without a preview the original doubles as preview and must fit 1MB).
+  Use this instead of a Flex hero image for tall artwork — heroes are
+  cropped to 20:13.
 - `get_line_quota` — monthly Push usage snapshot
 - `setup_line_rich_menu` — create/replace the family rich menu (below)
 

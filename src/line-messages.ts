@@ -214,6 +214,28 @@ export function cardMessages(cards: LineCard[], quickReplies?: LineQuickReply[])
   return withQuickReply([message], quickReplies)
 }
 
+// Image message: shown at full aspect ratio in the talk (unlike a Flex
+// hero image, which is cropped to 20:13). LINE limits: original JPEG/PNG
+// up to 10MB, preview JPEG/PNG up to 1MB; both must be https URLs. When
+// no preview is given the original doubles as the preview, so it must
+// then also fit the 1MB preview limit.
+export function imageMessages(
+  imageUrl: string,
+  previewUrl?: string,
+  quickReplies?: LineQuickReply[],
+): LineMessage[] {
+  return withQuickReply(
+    [
+      {
+        type: 'image',
+        originalContentUrl: imageUrl,
+        previewImageUrl: previewUrl ?? imageUrl,
+      },
+    ],
+    quickReplies,
+  )
+}
+
 export function locationMessages(location: LineLocation, quickReplies?: LineQuickReply[]): LineMessage[] {
   return withQuickReply(
     [

@@ -10,6 +10,7 @@ import { sendSideChat, sideChatExists, type Vm } from './link/chat.ts'
 import {
   cardMessages,
   composeLineMessages,
+  imageMessages,
   locationMessages,
   textMessages,
   validLiffId,
@@ -1145,6 +1146,18 @@ export class Inbox extends DurableObject<MuseBindings> {
     quickReplies?: LineQuickReply[],
   ) {
     return this.sendLineProactive(sendId, destination, locationMessages(location, quickReplies))
+  }
+
+  async sendLineImage(
+    sendId: string,
+    destination: 'group' | 'user',
+    imageUrl: string,
+    previewUrl?: string,
+    quickReplies?: LineQuickReply[],
+  ) {
+    return this.sendLineProactive(
+      sendId, destination, imageMessages(imageUrl, previewUrl, quickReplies),
+    )
   }
 
   // Shared proactive-send discipline: per-destination toggle fail-closed,
