@@ -30,6 +30,7 @@ test('MCP readers inspect delivery rules; only administrators can change them', 
     'create_settings_link',
     'get_delivery_breaker',
     'get_delivery_status',
+    'get_line_quota',
     'get_setup_status',
     'list_side_chats',
     'list_sources',
@@ -37,6 +38,7 @@ test('MCP readers inspect delivery rules; only administrators can change them', 
     'send_line_location',
     'send_line_message',
     'send_test_notification',
+    'setup_line_rich_menu',
   ])
 
   assert.deepEqual((await reader.callTool({ name: 'list_side_chats' })).structuredContent, {

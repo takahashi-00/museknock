@@ -23,13 +23,33 @@ type DeliveryControls = Pick<
   | 'sendLineMessage'
   | 'sendLineCards'
   | 'sendLineLocation'
+  | 'getLineQuota'
+  | 'setupLineRichMenu'
 >
 
 const quickRepliesSchema = z
-  .array(z.string().min(1).max(300))
+  .array(
+    z.union([
+      z.string().min(1).max(300),
+      z.object({
+        label: z.string().min(1).max(20),
+        type: z
+          .enum(['message', 'postback', 'datetimepicker', 'camera', 'cameraRoll', 'location'])
+          .optional()
+          .describe('Action type; defaults to message. postback/datetimepicker taps stay silent in the talk and arrive as postback events.'),
+        text: z.string().max(300).optional().describe('Message text for type=message; defaults to the label.'),
+        data: z.string().max(300).optional().describe('Postback data for type=postback/datetimepicker (required there).'),
+        displayText: z.string().max(300).optional(),
+        mode: z.enum(['date', 'time', 'datetime']).optional().describe('Picker mode for type=datetimepicker.'),
+        initial: z.string().max(30).optional(),
+        min: z.string().max(30).optional(),
+        max: z.string().max(30).optional(),
+      }),
+    ]),
+  )
   .max(13)
   .optional()
-  .describe('Optional quick-reply button labels (max 13). Tapping one sends the label as a message.')
+  .describe('Optional quick-reply buttons (max 13). A string sends that text as a message; an object selects a LINE action (postback, datetimepicker, camera, cameraRoll, location).')
 
 const lineSendAnnotations = {
   readOnlyHint: false,
@@ -270,13 +290,13 @@ export async function handleMcp(
       .enum(['group', 'user'])
       .describe("'group' for the family group, 'user' for the owner 1:1.")
     const proactiveNote =
-      'Each destination is enabled separately in the Worker secrets (LINE_PROACTIVE_GROUP / LINE_PROACTIVE_USER); a disabled destination refuses. The destination ID comes from the Worker allowlists, never from the caller. Sends share the 180/month LINE push cap with replies, charged per bubble. Generate a UUID sendId for each new message and reuse it when retrying that message.'
+      'Each destination is enabled separately in the Worker secrets (LINE_PROACTIVE_GROUP / LINE_PROACTIVE_USER); a disabled destination refuses. The destination ID comes from the Worker allowlists, never from the caller. Sends share the 180/month LINE push cap with replies, charged per recipient (a group push costs the member count). Generate a UUID sendId for each new message and reuse it when retrying that message.'
 
     server.registerTool(
       'send_line_message',
       {
         description:
-          'Send a proactive LINE text message to a pre-configured destination: the allowlisted family group or the owner (1:1). Long text is split into up to 5 bubbles. A ```line-ui JSON block in the text renders as cards, a location, or quick replies. ' +
+          'Send a proactive LINE text message to a pre-configured destination: the allowlisted family group or the owner (1:1). Long text is split into up to 5 bubbles. A ```line-ui JSON block in the text renders as cards, a location, a sticker, or quick replies. ' +
           proactiveNote,
         inputSchema: {
           sendId: sendIdSchema,
@@ -354,6 +374,40 @@ export async function handleMcp(
         ),
     )
 
+    server.registerTool(
+      'get_line_quota',
+      {
+        description:
+          'Read the monthly LINE Push usage: the local counter, the measured consumption from the LINE quota API, the effective count the 180/month guard uses, and the family group recipient charge.',
+        annotations: readOnly,
+      },
+      async () => {
+        const outcome = await inbox.getLineQuota()
+        if (outcome.state === 'unconfigured') {
+          return failure('Set LINE_CHANNEL_ACCESS_TOKEN in the Worker secrets first.')
+        }
+        return result(outcome)
+      },
+    )
+
+    server.registerTool(
+      'setup_line_rich_menu',
+      {
+        description:
+          'Create (or replace) the family rich menu with the embedded Muse artwork and link it to already-approved family members. It is never set as the default menu and never linked to the owner; newly approved members are linked automatically by the /approve-user LINE command.',
+        annotations: lineSendAnnotations,
+      },
+      async () => {
+        const outcome = await inbox.setupLineRichMenu()
+        if (outcome.state === 'unconfigured') {
+          return failure('Set LINE_CHANNEL_ACCESS_TOKEN in the Worker secrets first.')
+        }
+        if (outcome.state === 'send_failed') {
+          return failure(`LINE did not accept the rich menu (${outcome.outcome}).`)
+        }
+        return result(outcome)
+      },
+    )
   }
 
   if (role === 'reply') {
@@ -361,7 +415,7 @@ export async function handleMcp(
       'reply_to_line',
       {
         description:
-          'Reply once to a LINE user whose message arrived through this Worker. Pass the delivery ID from the LINE notification and the reply text; the Worker resolves the destination from that delivery. A delivery can be answered only once. Replies within about 50 seconds use the free Reply API; later replies use Push and count toward the 180/month cap (per bubble). Long text is split into up to 5 bubbles. The text may contain one ```line-ui JSON block rendered as rich UI: {"type":"cards","cards":[{"title":"...","text":"...","imageUrl":"https://...","buttons":[{"label":"...","text":"..."}]}]}, {"type":"location","title":"...","address":"...","latitude":35.0,"longitude":139.0}, or {"type":"quickReplies","items":["はい","いいえ"]}; cards/location blocks may also carry "quickReplies":[...].',
+          'Reply once to a LINE user whose message arrived through this Worker. Pass the delivery ID from the LINE notification and the reply text; the Worker resolves the destination from that delivery. A delivery can be answered only once. Replies within about 50 seconds use the free Reply API; later replies use Push and count toward the 180/month cap per recipient (a group reply costs the member count). Long text is split into up to 5 bubbles. The reply quotes the incoming message by default when it carried a quoteToken (pass quote:false to suppress). In a group, pass mention:true (or "mention":true in the line-ui block) to @mention the sender. The text may contain one ```line-ui JSON block rendered as rich UI: {"type":"cards","cards":[{"title":"...","text":"...","imageUrl":"https://...","buttons":[{"label":"...","text":"..."}]}]}, {"type":"location","title":"...","address":"...","latitude":35.0,"longitude":139.0}, {"type":"sticker","packageId":"446","stickerId":"1988"}, or {"type":"quickReplies","items":["はい","いいえ"]}; cards/location/sticker blocks may also carry "quickReplies":[...], whose items may be action objects such as {"label":"日時","type":"datetimepicker","data":"remind","mode":"datetime"} or {"label":"現在地","type":"location"}.',
         inputSchema: {
           id: z.uuid().describe('Delivery ID of the LINE notification being answered.'),
           text: z
@@ -370,6 +424,14 @@ export async function handleMcp(
             .max(24500)
             .describe('Reply text to send to the LINE user.'),
           quickReplies: quickRepliesSchema,
+          quote: z
+            .boolean()
+            .optional()
+            .describe('Quote the incoming message (default true when it carried a quoteToken).'),
+          mention: z
+            .boolean()
+            .optional()
+            .describe('Group replies only: @mention the sender at the head of the reply.'),
         },
         annotations: {
           readOnlyHint: false,
@@ -378,8 +440,8 @@ export async function handleMcp(
           openWorldHint: true,
         },
       },
-      async ({ id, text, quickReplies }) => {
-        const outcome = await inbox.replyToLine(id, text, quickReplies)
+      async ({ id, text, quickReplies, quote, mention }) => {
+        const outcome = await inbox.replyToLine(id, text, quickReplies, { quote, mention })
         switch (outcome.state) {
           case 'replied':
             return result(outcome)

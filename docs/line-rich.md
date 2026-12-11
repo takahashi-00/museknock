@@ -5,14 +5,40 @@ fail-closed, the 180/month Push cap stays shared between replies and
 proactive sends, and the reply-only MCP role still exposes exactly one
 tool (`reply_to_line`).
 
+## Push charging and quota guard
+
+LINE charges Push **per recipient, not per bubble**: a 1:1 push costs 1,
+a group push costs the group member count (Group Member Count API,
+cached 1 hour; stale cache, then a conservative fallback of 10, on fetch
+failure). The guard's effective monthly count is the measured
+consumption from `GET /v2/bot/message/quota/consumption` (cached 5
+minutes) plus local increments since that measurement, falling back to
+the local counter when the API is unreachable. The admin tool
+`get_line_quota` reports local count, measured usage, effective count,
+and the group recipient charge.
+
 ## Inbound
 
 - **Typing indicator**: allowed 1:1 messages start the LINE Loading
-  Animation (60s); it clears when the reply lands.
+  Animation (60s); it clears when the reply lands. LINE does not offer
+  it in group chats.
 - **Images (1:1)**: image messages are fetched via the Content API
   (max 2MiB, JPEG/PNG/GIF/WebP) and attached to the Muse turn as an
   image item. Oversized or unfetchable images are forwarded as a text
   event with `imageForwarded: false` and an `imageNote`.
+- **Voice messages (1:1 and group)**: audio is fetched via the Content
+  API (max 10MiB) and transcribed with Cloudflare Workers AI Whisper
+  (`@cf/openai/whisper-large-v3-turbo`, plain `@cf/openai/whisper`
+  fallback; requires the `AI` binding in `wrangler.jsonc`). The event
+  carries `transcript` and `audioForwarded: true`; failures forward
+  with `audioForwarded: false` and an `audioNote` instead of dropping
+  the message.
+- **Location messages (1:1 and group)**: latitude/longitude/address are
+  forwarded as-is.
+- **Postbacks**: postback events (including datetimepicker results in
+  `postback.params`) forward like messages, with the same allowlist and
+  reply-token handling. Tapping a postback/datetimepicker quick reply
+  stays silent in the talk.
 - **Group sender names**: group events carry `senderName` from the Group
   Member Profile API (shortened ID fallback).
 - **Group reaction mode**: by default every post from an allowlisted
@@ -21,16 +47,33 @@ tool (`reply_to_line`).
 - **Dynamic group allowlist**: the owner's `/allow-group` and
   `/disallow-group` commands store a per-group decision in the Worker
   that overrides `LINE_ALLOWED_GROUP_IDS`.
+- **Family member detection**: `follow` and `memberJoined` events record
+  the user (with display name) in a pending list. Nothing is forwarded
+  for them until the owner approves with `/approve-user`; approval adds
+  them to the dynamic user allowlist (overriding
+  `LINE_ALLOWED_USER_IDS`) and links the family rich menu to them.
+  `/disallow-user` stops them again and unlinks the menu.
 
 ## Replies
 
 - **Reply/Push auto-switch**: replies within ~50 seconds of receipt use
-  the free Reply API; later replies (or a rejected reply token) use Push.
-  Only Push bubbles count against the monthly cap.
+  the free Reply API; later replies (or a rejected reply token) use
+  Push, charged per recipient as above.
+- **Quote replies**: on by default when the incoming message carried a
+  `quoteToken` (attached to the first text bubble). Suppress with
+  `quote: false` on `reply_to_line` or `"quote": false` in the line-ui
+  block.
+- **Mentions**: group replies can @mention the sender via
+  `mention: true` on `reply_to_line` or `"mention": true` in the
+  line-ui block; the first bubble becomes textV2 with a `{sender}`
+  placeholder.
 - **Long text** is split into up to 5 bubbles of 5000 chars
   (`reply_to_line` / `send_line_message` accept up to 24500 chars).
-- **Quick replies**: pass `quickReplies: ["はい", "いいえ"]` to
-  `reply_to_line` or the proactive send tools.
+- **Quick replies**: `quickReplies` on `reply_to_line` and the
+  proactive send tools. Items are label strings (message action) or
+  action objects: `{"label":"日時","type":"datetimepicker","data":"remind","mode":"datetime"}`,
+  `{"label":"現在地","type":"location"}`, `camera`, `cameraRoll`, and
+  silent `postback`.
 - **Rich block**: one fenced block in the reply text renders as rich UI
   and is removed from the plain text. Malformed blocks fall back to
   plain text, so a reply is never lost.
@@ -44,20 +87,34 @@ tool (`reply_to_line`).
   Other shapes:
 
   - `{"type":"location","title":"駅","address":"住所","latitude":35.68,"longitude":139.76}`
+  - `{"type":"sticker","packageId":"446","stickerId":"1988"}`
   - `{"type":"quickReplies","items":["はい","いいえ"]}`
-  - `cards` (max 12) and `location` blocks may also carry
-    `"quickReplies": [...]`.
+  - `cards` / `location` / `sticker` blocks may also carry
+    `"quickReplies": [...]`, `"mention": true`, `"quote": false`.
 
 ## Proactive sends (admin role)
 
 - `send_line_message` — text (with optional line-ui block / quick replies)
 - `send_line_cards` — Flex Message carousel
 - `send_line_location` — location card
+- `get_line_quota` — monthly Push usage snapshot
+- `setup_line_rich_menu` — create/replace the family rich menu (below)
 
-All three share the same discipline: per-destination toggle
+All sends share the same discipline: per-destination toggle
 (`LINE_PROACTIVE_GROUP` / `LINE_PROACTIVE_USER`, exactly `1` enables),
 destination resolved only from the allowlists, UUID idempotency key,
-180/month cap charged per bubble.
+180/month cap charged per recipient.
+
+## Family rich menu
+
+`setup_line_rich_menu` creates the 3x2 family menu (買い物リスト /
+今日の予定 / 天気 / 調べもの / 家族へ連絡 / ヘルプ, message actions;
+2500x1686 JPEG embedded in `src/line-rich-menu-image.ts`) and uploads
+its image. It is **never set as the default menu** and never linked to
+the owner, so the owner's 1:1 talk stays menu-free. Approved family
+members are linked per user (on `/approve-user`, and re-linked on
+setup); `/disallow-user` unlinks. Superseded menus with the same name
+are deleted after re-linking.
 
 ## LINE commands (owner only)
 
@@ -71,3 +128,6 @@ is `LINE_OWNER_USER_ID`, or the first entry of `LINE_ALLOWED_USER_IDS`.
 - `/chat <番号/名前>` — route this talk (1:1 or group) to that side chat
 - `/chat add <名前> <URL>` — register a side chat and route to it
 - `/chat reset` — back to the default active side chat
+- `/pending-users` — family members awaiting approval
+- `/approve-user <番号|all>` — approve (allowlist + rich menu link)
+- `/disallow-user [番号]` — list approved members / stop one

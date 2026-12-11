@@ -12,6 +12,8 @@ export type HookEvent = Omit<Delivery, 'id'> & {
   // LINE reply token for the free Reply API. Kept out of the notification
   // text; stored only on the line_requests record.
   lineReplyToken?: string
+  // LINE quote token of the incoming message, for quote replies.
+  lineQuoteToken?: string
   // Image fetched from LINE (1:1 only), stored beside the queued event and
   // attached to the Muse turn at delivery time.
   lineImage?: { mimeType: string; filename: string; dataBase64: string }
@@ -38,6 +40,7 @@ export type LineRequest = {
   latencyMs: number | null
   outcome: string | null
   replyToken: string | null
+  quoteToken: string | null
   sourceType: string | null
   senderId: string | null
 }
@@ -204,9 +207,39 @@ export class DeliveryQueue {
         key TEXT NOT NULL PRIMARY KEY,
         createdAt INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS line_pending_users (
+        userId TEXT NOT NULL PRIMARY KEY,
+        displayName TEXT,
+        source TEXT NOT NULL,
+        groupId TEXT,
+        firstSeenAt INTEGER NOT NULL,
+        lastSeenAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS line_dynamic_users (
+        userId TEXT NOT NULL PRIMARY KEY,
+        displayName TEXT,
+        allowed INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS line_group_members (
+        groupId TEXT NOT NULL PRIMARY KEY,
+        count INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS line_quota (
+        month TEXT NOT NULL PRIMARY KEY,
+        usage INTEGER NOT NULL,
+        selfAtFetch INTEGER NOT NULL,
+        fetchedAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS line_rich_menu (
+        id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+        richMenuId TEXT NOT NULL,
+        updatedAt INTEGER NOT NULL
+      );
     `)
     // Columns added after the first deployment; ignore "already exists".
-    for (const column of ['replyToken TEXT', 'sourceType TEXT', 'senderId TEXT']) {
+    for (const column of ['replyToken TEXT', 'sourceType TEXT', 'senderId TEXT', 'quoteToken TEXT']) {
       try {
         this.sql.exec(`ALTER TABLE line_requests ADD COLUMN ${column}`)
       } catch {
@@ -524,17 +557,19 @@ export class DeliveryQueue {
     replyToken?: string,
     sourceType?: string,
     senderId?: string,
+    quoteToken?: string,
   ) {
     this.sql.exec(
-      'INSERT OR IGNORE INTO line_requests (id, userId, receivedAt, replyToken, sourceType, senderId) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT OR IGNORE INTO line_requests (id, userId, receivedAt, replyToken, sourceType, senderId, quoteToken) VALUES (?, ?, ?, ?, ?, ?, ?)',
       id, userId, receivedAt, replyToken ?? null, sourceType ?? null, senderId ?? null,
+      quoteToken ?? null,
     )
   }
 
   lineRequest(id: string): LineRequest | undefined {
     return this.sql
       .exec<LineRequest>(
-        'SELECT id, userId, receivedAt, state, repliedAt, latencyMs, outcome, replyToken, sourceType, senderId FROM line_requests WHERE id = ?',
+        'SELECT id, userId, receivedAt, state, repliedAt, latencyMs, outcome, replyToken, quoteToken, sourceType, senderId FROM line_requests WHERE id = ?',
         id,
       )
       .toArray()[0]
@@ -549,26 +584,30 @@ export class DeliveryQueue {
 
   // Claim a reply. When replyEligible is true the free Reply API will be
   // tried first, so the push cap is not checked here; the caller re-checks
-  // the cap before falling back to Push. Push quota is charged per bubble.
+  // the cap before falling back to Push. LINE charges Push per recipient
+  // (not per bubble), so `charge` is the recipient count of one request.
+  // `countFloor` lets the caller raise the effective monthly count with
+  // the measured quota consumption when it exceeds the local counter.
   claimLineReply(
     id: string,
     month: string,
     limit: number,
-    bubbles: number,
+    charge: number,
     replyEligible: boolean,
+    countFloor = 0,
   ): LineReplyClaim {
     return this.storage.transactionSync(() => {
       const row = this.sql
         .exec<LineRequest>(
-          'SELECT id, userId, receivedAt, state, repliedAt, latencyMs, outcome, replyToken, sourceType, senderId FROM line_requests WHERE id = ?',
+          'SELECT id, userId, receivedAt, state, repliedAt, latencyMs, outcome, replyToken, quoteToken, sourceType, senderId FROM line_requests WHERE id = ?',
           id,
         )
         .toArray()[0]
       if (!row) return { state: 'missing' } as const
       if (row.state === 'replied') return { state: 'already_replied' } as const
       if (row.state === 'sending') return { state: 'in_progress' } as const
-      const count = this.linePushCount(month)
-      if (!replyEligible && count + bubbles > limit) {
+      const count = Math.max(this.linePushCount(month), countFloor)
+      if (!replyEligible && count + charge > limit) {
         return { state: 'limit_reached', month, count } as const
       }
       this.sql.exec("UPDATE line_requests SET state = 'sending' WHERE id = ?", id)
@@ -584,20 +623,21 @@ export class DeliveryQueue {
     destination: string,
     month: string,
     limit: number,
-    bubbles: number,
+    charge: number,
+    countFloor = 0,
   ): LineSendClaim {
     return this.storage.transactionSync(() => {
       const existing = this.sql
         .exec<LineRequest>(
-          'SELECT id, userId, receivedAt, state, repliedAt, latencyMs, outcome, replyToken, sourceType, senderId FROM line_requests WHERE id = ?',
+          'SELECT id, userId, receivedAt, state, repliedAt, latencyMs, outcome, replyToken, quoteToken, sourceType, senderId FROM line_requests WHERE id = ?',
           id,
         )
         .toArray()[0]
-      const count = this.linePushCount(month)
+      const count = Math.max(this.linePushCount(month), countFloor)
       if (existing) {
         if (existing.state === 'replied') return { state: 'already_sent' } as const
         if (existing.state === 'sending') return { state: 'in_progress' } as const
-        if (count + bubbles > limit) return { state: 'limit_reached', month, count } as const
+        if (count + charge > limit) return { state: 'limit_reached', month, count } as const
         this.sql.exec(
           "UPDATE line_requests SET state = 'sending', userId = ? WHERE id = ?",
           destination,
@@ -605,7 +645,7 @@ export class DeliveryQueue {
         )
         return { state: 'claimed', destination } as const
       }
-      if (count + bubbles > limit) return { state: 'limit_reached', month, count } as const
+      if (count + charge > limit) return { state: 'limit_reached', month, count } as const
       this.sql.exec(
         "INSERT INTO line_requests (id, userId, receivedAt, state) VALUES (?, ?, ?, 'sending')",
         id,
@@ -616,18 +656,18 @@ export class DeliveryQueue {
     })
   }
 
-  // pushBubbles is 0 for a free Reply API send; the monthly counter only
-  // ever counts Push API bubbles.
-  completeLineReply(id: string, month: string, latencyMs: number, pushBubbles: number): number {
+  // pushCharge is 0 for a free Reply API send; the monthly counter only
+  // ever counts Push recipients.
+  completeLineReply(id: string, month: string, latencyMs: number, pushCharge: number): number {
     return this.storage.transactionSync(() => {
       this.sql.exec(
         "UPDATE line_requests SET state = 'replied', repliedAt = ?, latencyMs = ?, outcome = 'sent' WHERE id = ? AND state = 'sending'",
         Date.now(), latencyMs, id,
       )
-      if (pushBubbles > 0) {
+      if (pushCharge > 0) {
         this.sql.exec(
           'INSERT INTO line_push_months (month, count) VALUES (?, ?) ON CONFLICT(month) DO UPDATE SET count = count + ?',
-          month, pushBubbles, pushBubbles,
+          month, pushCharge, pushCharge,
         )
       }
       return this.linePushCount(month)
@@ -658,6 +698,158 @@ export class DeliveryQueue {
     this.sql.exec(
       'INSERT INTO line_dynamic_groups (groupId, allowed, updatedAt) VALUES (?, ?, ?) ON CONFLICT(groupId) DO UPDATE SET allowed = excluded.allowed, updatedAt = excluded.updatedAt',
       groupId, allowed ? 1 : 0, Date.now(),
+    )
+  }
+
+  // Dynamic user allowlist managed by the owner's /approve-user and
+  // /disallow-user LINE commands. A stored row decides; users without a
+  // row fall back to the LINE_ALLOWED_USER_IDS environment list. Family
+  // members detected via follow/memberJoined events sit in
+  // line_pending_users until the owner approves them; approval also links
+  // the family rich menu (handled by the Inbox).
+  lineUserDynamic(userId: string): boolean | undefined {
+    const row = this.sql
+      .exec<{ allowed: number }>(
+        'SELECT allowed FROM line_dynamic_users WHERE userId = ?',
+        userId,
+      )
+      .toArray()[0]
+    return row ? row.allowed === 1 : undefined
+  }
+
+  noteLinePendingUser(
+    userId: string,
+    displayName: string | undefined,
+    source: string,
+    groupId: string | undefined,
+  ) {
+    if (this.lineUserDynamic(userId) !== undefined) return
+    const now = Date.now()
+    this.sql.exec(
+      `INSERT INTO line_pending_users (userId, displayName, source, groupId, firstSeenAt, lastSeenAt)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(userId) DO UPDATE SET
+         displayName = COALESCE(excluded.displayName, line_pending_users.displayName),
+         source = excluded.source, groupId = excluded.groupId,
+         lastSeenAt = excluded.lastSeenAt`,
+      userId, displayName ?? null, source, groupId ?? null, now, now,
+    )
+  }
+
+  listLinePendingUsers(): {
+    userId: string
+    displayName: string | null
+    source: string
+    groupId: string | null
+    firstSeenAt: number
+  }[] {
+    return this.sql
+      .exec<{
+        userId: string
+        displayName: string | null
+        source: string
+        groupId: string | null
+        firstSeenAt: number
+      }>(
+        'SELECT userId, displayName, source, groupId, firstSeenAt FROM line_pending_users ORDER BY firstSeenAt',
+      )
+      .toArray()
+  }
+
+  approveLineUser(userId: string): { displayName: string | null } | undefined {
+    return this.storage.transactionSync(() => {
+      const pending = this.sql
+        .exec<{ displayName: string | null }>(
+          'SELECT displayName FROM line_pending_users WHERE userId = ?',
+          userId,
+        )
+        .toArray()[0]
+      if (!pending) return undefined
+      this.sql.exec('DELETE FROM line_pending_users WHERE userId = ?', userId)
+      this.sql.exec(
+        `INSERT INTO line_dynamic_users (userId, displayName, allowed, updatedAt)
+         VALUES (?, ?, 1, ?)
+         ON CONFLICT(userId) DO UPDATE SET allowed = 1,
+           displayName = COALESCE(excluded.displayName, line_dynamic_users.displayName),
+           updatedAt = excluded.updatedAt`,
+        userId, pending.displayName, Date.now(),
+      )
+      return pending
+    })
+  }
+
+  listLineDynamicUsers(): { userId: string; displayName: string | null; allowed: number }[] {
+    return this.sql
+      .exec<{ userId: string; displayName: string | null; allowed: number }>(
+        'SELECT userId, displayName, allowed FROM line_dynamic_users ORDER BY updatedAt',
+      )
+      .toArray()
+  }
+
+  disallowLineUser(userId: string): boolean {
+    const row = this.sql
+      .exec<{ userId: string }>('SELECT userId FROM line_dynamic_users WHERE userId = ?', userId)
+      .toArray()[0]
+    if (!row) return false
+    this.sql.exec(
+      'UPDATE line_dynamic_users SET allowed = 0, updatedAt = ? WHERE userId = ?',
+      Date.now(), userId,
+    )
+    return true
+  }
+
+  // Cached group member count for recipient-based Push charging.
+  lineGroupMemberCount(groupId: string): { count: number; updatedAt: number } | undefined {
+    return this.sql
+      .exec<{ count: number; updatedAt: number }>(
+        'SELECT count, updatedAt FROM line_group_members WHERE groupId = ?',
+        groupId,
+      )
+      .toArray()[0]
+  }
+
+  setLineGroupMemberCount(groupId: string, count: number) {
+    this.sql.exec(
+      `INSERT INTO line_group_members (groupId, count, updatedAt) VALUES (?, ?, ?)
+       ON CONFLICT(groupId) DO UPDATE SET count = excluded.count, updatedAt = excluded.updatedAt`,
+      groupId, count, Date.now(),
+    )
+  }
+
+  // Measured monthly Push consumption from the LINE quota API, cached with
+  // the local counter value at fetch time so later local increments can be
+  // added on top of the measured value.
+  lineQuota(month: string): { usage: number; selfAtFetch: number; fetchedAt: number } | undefined {
+    return this.sql
+      .exec<{ usage: number; selfAtFetch: number; fetchedAt: number }>(
+        'SELECT usage, selfAtFetch, fetchedAt FROM line_quota WHERE month = ?',
+        month,
+      )
+      .toArray()[0]
+  }
+
+  setLineQuota(month: string, usage: number, selfAtFetch: number) {
+    this.sql.exec(
+      `INSERT INTO line_quota (month, usage, selfAtFetch, fetchedAt) VALUES (?, ?, ?, ?)
+       ON CONFLICT(month) DO UPDATE SET usage = excluded.usage,
+         selfAtFetch = excluded.selfAtFetch, fetchedAt = excluded.fetchedAt`,
+      month, usage, selfAtFetch, Date.now(),
+    )
+  }
+
+  lineRichMenuId(): string | undefined {
+    const row = this.sql
+      .exec<{ richMenuId: string }>('SELECT richMenuId FROM line_rich_menu WHERE id = 1')
+      .toArray()[0]
+    return row?.richMenuId
+  }
+
+  setLineRichMenuId(richMenuId: string) {
+    this.sql.exec(
+      `INSERT INTO line_rich_menu (id, richMenuId, updatedAt) VALUES (1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET richMenuId = excluded.richMenuId,
+         updatedAt = excluded.updatedAt`,
+      richMenuId, Date.now(),
     )
   }
 

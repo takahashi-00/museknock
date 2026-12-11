@@ -8,5 +8,6 @@
   "durable_objects": {
     "bindings": [{ "name": "INBOX", "class_name": "Inbox" }]
   },
+  "ai": { "binding": "AI" },
   "exports": { "Inbox": { "type": "durable-object", "storage": "sqlite" } }
 }

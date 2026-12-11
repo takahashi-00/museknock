@@ -14,7 +14,7 @@ const secrets = {
   MCP_REPLY_TOKEN: 'MCP_REPLY_TOKEN-test',
 }
 
-type LineCall = { url: string; body: Record<string, unknown> }
+type LineCall = { url: string; method: string; body: Record<string, unknown> }
 
 function lineOutbound(calls: LineCall[], overrides: Record<string, () => Response> = {}) {
   return async (request: Request) => {
@@ -22,7 +22,7 @@ function lineOutbound(calls: LineCall[], overrides: Record<string, () => Respons
     if (url.hostname === 'api.line.me' || url.hostname === 'api-data.line.me') {
       const override = overrides[url.pathname]
       if (override) return override()
-      if (url.pathname.endsWith('/content')) {
+      if (url.pathname.endsWith('/content') && request.method === 'GET') {
         return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]), {
           headers: { 'Content-Type': 'image/jpeg' },
         })
@@ -30,7 +30,26 @@ function lineOutbound(calls: LineCall[], overrides: Record<string, () => Respons
       if (url.pathname.includes('/member/')) {
         return Response.json({ displayName: 'たろう', userId: 'U1' })
       }
-      calls.push({ url: url.pathname, body: await request.json() })
+      if (url.pathname.endsWith('/members/count')) {
+        return Response.json({ count: 4 })
+      }
+      if (url.pathname === '/v2/bot/message/quota/consumption') {
+        return Response.json({ totalUsage: 0 })
+      }
+      if (url.pathname === '/v2/bot/richmenu/list') {
+        return Response.json({ richmenus: [] })
+      }
+      const text = await request.text()
+      let body: Record<string, unknown> = {}
+      try {
+        body = text ? JSON.parse(text) : {}
+      } catch {
+        body = { rawBytes: text.length }
+      }
+      calls.push({ url: url.pathname, method: request.method, body })
+      if (url.pathname === '/v2/bot/richmenu' && request.method === 'POST') {
+        return Response.json({ richMenuId: 'menu-1' })
+      }
       return Response.json({})
     }
     return new Response(null, { status: 503 })
@@ -118,7 +137,7 @@ test('1:1 message starts loading and a fast reply uses the free Reply API', asyn
   assert.ok(messages[0].quickReply)
 })
 
-test('stale reply token falls back to Push with bubble counting', async (t) => {
+test('stale reply token falls back to Push charged per recipient', async (t) => {
   const calls: LineCall[] = []
   const worker = await startConfiguredWorker(lineOutbound(calls), secrets)
   t.after(() => worker.close())
@@ -134,7 +153,7 @@ test('stale reply token falls back to Push with bubble counting', async (t) => {
     arguments: { id, text: 'あ'.repeat(6000) },
   })
   assert.equal((outcome.structuredContent as { via: string }).via, 'push')
-  assert.equal((outcome.structuredContent as { monthCount: number }).monthCount, 2)
+  assert.equal((outcome.structuredContent as { monthCount: number }).monthCount, 1)
   const push = calls.find((call) => call.url === '/v2/bot/message/push')
   assert.ok(push)
   const messages = push.body.messages as Record<string, unknown>[]
@@ -282,6 +301,218 @@ test('/chat lists, switches, and routes later LINE messages', async (t) => {
   assert.equal((await postLine(worker.url, [textEvent('S5', '既定に戻した投稿')])).status, 200)
   const after = await worker.storedEvents()
   assert.equal(after[1].sessionId, 'same-chat')
+})
+
+test('group push charges the member count and quota guard uses measured usage', async (t) => {
+  const calls: LineCall[] = []
+  const worker = await startConfiguredWorker(
+    lineOutbound(calls, {
+      '/v2/bot/message/quota/consumption': () => Response.json({ totalUsage: 179 }),
+    }),
+    { ...secrets, LINE_PROACTIVE_GROUP: '1' },
+  )
+  t.after(() => worker.close())
+  const admin = await connect(new URL('/mcp', worker.url), 'MCP_ADMIN_TOKEN-test')
+  t.after(() => admin.close())
+  // Measured usage 179 + group charge 4 exceeds the 180 cap.
+  const blocked = await admin.callTool({
+    name: 'send_line_message',
+    arguments: {
+      sendId: '123e4567-e89b-42d3-a456-426614174010',
+      destination: 'group',
+      text: 'お知らせ',
+    },
+  })
+  assert.equal(blocked.isError, true)
+  assert.equal(calls.filter((call) => call.url === '/v2/bot/message/push').length, 0)
+
+  const quota = await admin.callTool({ name: 'get_line_quota', arguments: {} })
+  const quotaBody = quota.structuredContent as {
+    measuredUsage: number
+    effectiveCount: number
+    groupRecipients: number
+  }
+  assert.equal(quotaBody.measuredUsage, 179)
+  assert.equal(quotaBody.effectiveCount, 179)
+  assert.equal(quotaBody.groupRecipients, 4)
+})
+
+test('quote reply and group mention ride the first text bubble', async (t) => {
+  const calls: LineCall[] = []
+  const worker = await startConfiguredWorker(lineOutbound(calls), secrets)
+  t.after(() => worker.close())
+  const event = textEvent('Q1', '質問です', { type: 'group', groupId: 'G1', userId: 'U1' })
+  ;(event.message as Record<string, unknown>).quoteToken = 'quote-Q1'
+  assert.equal((await postLine(worker.url, [event])).status, 200)
+
+  const reply = await connect(new URL('/mcp', worker.url), 'MCP_REPLY_TOKEN-test')
+  t.after(() => reply.close())
+  const id = await fixtureDeliveryId(worker, 'Q1')
+  const outcome = await reply.callTool({
+    name: 'reply_to_line',
+    arguments: { id, text: '答えは {これ} です', mention: true },
+  })
+  assert.equal(outcome.isError, undefined)
+  const replyCall = calls.find((call) => call.url === '/v2/bot/message/reply')
+  assert.ok(replyCall)
+  const messages = replyCall.body.messages as Record<string, unknown>[]
+  assert.equal(messages[0].type, 'textV2')
+  assert.equal(messages[0].quoteToken, 'quote-Q1')
+  assert.match(String(messages[0].text), /^\{sender\}/)
+  assert.match(String(messages[0].text), /\{\{これ\}\}/)
+  const substitution = messages[0].substitution as Record<string, Record<string, unknown>>
+  assert.deepEqual(substitution.sender, {
+    type: 'mention',
+    mentionee: { type: 'user', userId: 'U1' },
+  })
+})
+
+test('sticker line-ui and special quick replies compose', async (t) => {
+  const composed = composeLineMessages(
+    '了解\n```line-ui\n{"type":"sticker","packageId":"446","stickerId":1988,"quickReplies":[{"label":"日時","type":"datetimepicker","data":"remind","mode":"datetime"},{"label":"現在地","type":"location"},{"label":"静かに","type":"postback","data":"quiet"}]}\n```',
+  )
+  assert.equal(composed.messages.length, 2)
+  assert.deepEqual(composed.messages[1].type, 'sticker')
+  assert.equal(composed.messages[1].packageId, '446')
+  assert.equal(composed.messages[1].stickerId, '1988')
+  const quickReply = composed.messages[1].quickReply as {
+    items: { action: Record<string, unknown> }[]
+  }
+  assert.deepEqual(
+    quickReply.items.map((item) => item.action.type),
+    ['datetimepicker', 'location', 'postback'],
+  )
+})
+
+test('postback and location events forward for allowlisted senders only', async (t) => {
+  const calls: LineCall[] = []
+  const worker = await startConfiguredWorker(lineOutbound(calls), secrets)
+  t.after(() => worker.close())
+  const postback = {
+    type: 'postback',
+    webhookEventId: 'P1',
+    timestamp: Date.now(),
+    replyToken: 'token-P1',
+    source: { type: 'user', userId: 'U1' },
+    postback: { data: 'remind', params: { datetime: '2026-12-12T09:00' } },
+  }
+  const location = {
+    type: 'message',
+    webhookEventId: 'P2',
+    timestamp: Date.now(),
+    replyToken: 'token-P2',
+    source: { type: 'user', userId: 'U1' },
+    message: {
+      id: 'loc1',
+      type: 'location',
+      title: '自宅',
+      address: '住所',
+      latitude: 35.68,
+      longitude: 139.76,
+    },
+  }
+  const stranger = { ...postback, webhookEventId: 'P3', source: { type: 'user', userId: 'U9' } }
+  assert.equal((await postLine(worker.url, [postback, location, stranger])).status, 200)
+  const rows = await worker.storedEvents()
+  assert.equal(rows.length, 2)
+  assert.equal(JSON.parse(rows[0].text).postback.params.datetime, '2026-12-12T09:00')
+  assert.equal(JSON.parse(rows[1].text).message.latitude, 35.68)
+})
+
+test('audio without the AI binding forwards with a note', async (t) => {
+  const calls: LineCall[] = []
+  const worker = await startConfiguredWorker(lineOutbound(calls), secrets)
+  t.after(() => worker.close())
+  const event = {
+    type: 'message',
+    webhookEventId: 'A1',
+    timestamp: Date.now(),
+    replyToken: 'token-A1',
+    source: { type: 'user', userId: 'U1' },
+    message: { id: 'aud1', type: 'audio', duration: 3000, contentProvider: { type: 'line' } },
+  }
+  assert.equal((await postLine(worker.url, [event])).status, 200)
+  const rows = await worker.storedEvents()
+  assert.equal(rows.length, 1)
+  assert.equal(JSON.parse(rows[0].text).audioForwarded, false)
+})
+
+test('follow detection, owner approval, and per-user rich menu link', async (t) => {
+  const calls: LineCall[] = []
+  const worker = await startConfiguredWorker(lineOutbound(calls), secrets)
+  t.after(() => worker.close())
+  const admin = await connect(new URL('/mcp', worker.url), 'MCP_ADMIN_TOKEN-test')
+  t.after(() => admin.close())
+
+  // Rich menu setup creates + uploads, never sets a default, links nobody yet.
+  const setup = await admin.callTool({ name: 'setup_line_rich_menu', arguments: {} })
+  assert.equal(setup.isError, undefined)
+  const setupBody = setup.structuredContent as {
+    richMenuId: string
+    linkedUsers: number
+    defaultMenu: boolean
+  }
+  assert.equal(setupBody.richMenuId, 'menu-1')
+  assert.equal(setupBody.linkedUsers, 0)
+  assert.equal(setupBody.defaultMenu, false)
+  assert.ok(calls.some((call) => call.url === '/v2/bot/richmenu' && call.method === 'POST'))
+  assert.ok(
+    calls.some((call) => call.url === '/v2/bot/richmenu/menu-1/content'),
+    'image uploaded',
+  )
+  assert.ok(
+    !calls.some((call) => call.url.includes('/richmenu/all')),
+    'default menu untouched',
+  )
+
+  // A family member follows: pending only, their messages are dropped.
+  const follow = {
+    type: 'follow',
+    webhookEventId: 'F1',
+    timestamp: Date.now(),
+    replyToken: 'token-F1',
+    source: { type: 'user', userId: 'U2' },
+  }
+  assert.equal((await postLine(worker.url, [follow])).status, 200)
+  assert.equal(
+    (await postLine(worker.url, [textEvent('F2', '承認前の投稿', { type: 'user', userId: 'U2' })]))
+      .status,
+    200,
+  )
+  assert.equal((await worker.storedEvents()).length, 0)
+
+  // Owner lists and approves; approval links the family menu to U2 only.
+  assert.equal((await postLine(worker.url, [textEvent('F3', '/pending-users')])).status, 200)
+  assert.equal((await postLine(worker.url, [textEvent('F4', '/approve-user 1')])).status, 200)
+  assert.ok(
+    calls.some((call) => call.url === '/v2/bot/user/U2/richmenu/menu-1'),
+    'menu linked to approved member',
+  )
+  assert.ok(
+    !calls.some((call) => call.url.startsWith('/v2/bot/user/U1/richmenu')),
+    'owner gets no menu',
+  )
+
+  // Now U2 can talk; disallow stops them again and unlinks the menu.
+  assert.equal(
+    (await postLine(worker.url, [textEvent('F5', '承認後の投稿', { type: 'user', userId: 'U2' })]))
+      .status,
+    200,
+  )
+  assert.equal((await worker.storedEvents()).length, 1)
+  assert.equal((await postLine(worker.url, [textEvent('F6', '/disallow-user 1')])).status, 200)
+  assert.ok(
+    calls.some(
+      (call) => call.url === '/v2/bot/user/U2/richmenu' && call.method === 'DELETE',
+    ),
+    'menu unlinked on disallow',
+  )
+  assert.equal(
+    (await postLine(worker.url, [textEvent('F7', '停止後の投稿', { type: 'user', userId: 'U2' })]))
+      .status,
+    200,
+  )
+  assert.equal((await worker.storedEvents()).length, 1)
 })
 
 async function fixtureDeliveryId(

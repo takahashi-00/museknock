@@ -15,7 +15,9 @@ import {
   type LineCard,
   type LineLocation,
   type LineMessage,
+  type LineQuickReply,
 } from './line-messages.ts'
+import { lineRichMenuImageBase64 } from './line-rich-menu-image.ts'
 import { isLineCommand, lineOwnerId } from './providers/line.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
@@ -23,6 +25,10 @@ import { DeliveryQueue, type HookEvent } from './store.ts'
 import type { BatchResult, Claim, Outcome } from './delivery.ts'
 
 export type MuseBindings = MuseDeviceBindings & {
+  // Workers AI binding (Whisper transcription of LINE voice messages).
+  AI?: {
+    run: (model: string, input: Record<string, unknown>) => Promise<unknown>
+  }
   CIRCUIT_BREAKER?: string
   CREDENTIAL_ENCRYPTION_KEY?: string
   LINE_CHANNEL_ACCESS_TOKEN?: string
@@ -439,6 +445,7 @@ export class Inbox extends DurableObject<MuseBindings> {
           event.lineReplyToken,
           lineEvent.source?.type,
           lineEvent.source?.userId,
+          event.lineQuoteToken,
         )
       }
       if (event.lineImage) this.queue.storeLineImage(receipt.id, event.lineImage)
@@ -458,6 +465,21 @@ export class Inbox extends DurableObject<MuseBindings> {
     return this.queue.lineGroupDynamic(groupId)
   }
 
+  // Dynamic user allowlist lookup / pending-user recording for the LINE
+  // provider (follow and memberJoined detection).
+  lineUserDynamic(userId: string): boolean | undefined {
+    return this.queue.lineUserDynamic(userId)
+  }
+
+  noteLinePendingUser(
+    userId: string,
+    displayName: string | undefined,
+    source: string,
+    groupId: string | undefined,
+  ) {
+    this.queue.noteLinePendingUser(userId, displayName, source, groupId)
+  }
+
   // Owner-only LINE commands, answered through the free Reply API and
   // never forwarded to Muse. Runs at most once per webhook event.
   private async handleLineCommand(
@@ -474,7 +496,7 @@ export class Inbox extends DurableObject<MuseBindings> {
     const inGroup = lineEvent.source?.type === 'group' && !!lineEvent.source.groupId
     const scope = inGroup ? `group:${lineEvent.source!.groupId}` : 'user'
     let reply: string
-    let quickReplies: string[] | undefined
+    let quickReplies: LineQuickReply[] | undefined
     if (command === '/help') {
       reply = [
         'LINEコマンド一覧',
@@ -485,6 +507,9 @@ export class Inbox extends DurableObject<MuseBindings> {
         '/chat <番号/名前> … 送信先を切替',
         '/chat add <名前> <URL> … サイドチャットを登録して切替',
         '/chat reset … 送信先を既定に戻す',
+        '/pending-users … 承認待ちの家族メンバー一覧',
+        '/approve-user <番号> … 家族メンバーを承認（リッチメニューも付与）',
+        '/disallow-user <番号> … 承認済みメンバーを停止',
       ].join('\n')
     } else if (command === '/allow-group' || command === '/disallow-group') {
       if (!inGroup) {
@@ -536,8 +561,68 @@ export class Inbox extends DurableObject<MuseBindings> {
         this.queue.setLineChatRoute(scope, chat.name)
         reply = `送信先を「${chat.name}」に切り替えました。`
       }
+    } else if (command === '/pending-users' || (command === '/approve-user' && args.length === 0)) {
+      const pending = this.queue.listLinePendingUsers()
+      if (!pending.length) {
+        reply = '承認待ちのメンバーはいません。家族が友だち追加するかグループに参加すると、ここに表示されます。'
+      } else {
+        reply = [
+          '承認待ちメンバー',
+          ...pending.map(
+            (user, index) =>
+              `${index + 1}. ${user.displayName ?? `…${user.userId.slice(-6)}`}（${user.source === 'follow' ? '友だち追加' : 'グループ参加'}）`,
+          ),
+          '/approve-user <番号> で承認します。',
+        ].join('\n')
+        quickReplies = pending.slice(0, 13).map((_, index) => `/approve-user ${index + 1}`)
+      }
+    } else if (command === '/approve-user') {
+      const pending = this.queue.listLinePendingUsers()
+      const targets =
+        args[0] === 'all'
+          ? pending
+          : /^\d+$/.test(args[0]) && pending[Number(args[0]) - 1]
+            ? [pending[Number(args[0]) - 1]]
+            : []
+      if (!targets.length) {
+        reply = 'その番号の承認待ちメンバーはいません。/pending-users で確認してください。'
+      } else {
+        const names: string[] = []
+        for (const target of targets) {
+          const approved = this.queue.approveLineUser(target.userId)
+          if (!approved) continue
+          names.push(approved.displayName ?? `…${target.userId.slice(-6)}`)
+          await this.linkLineRichMenu(target.userId)
+        }
+        reply = names.length
+          ? `${names.join('、')} を承認しました。話しかけられるようになり、家族用リッチメニューも表示されます。`
+          : '承認できませんでした。/pending-users で確認してください。'
+      }
+    } else if (command === '/disallow-user') {
+      const users = this.queue.listLineDynamicUsers().filter((user) => user.allowed === 1)
+      if (args.length === 0) {
+        reply = users.length
+          ? [
+              '承認済みメンバー',
+              ...users.map(
+                (user, index) =>
+                  `${index + 1}. ${user.displayName ?? `…${user.userId.slice(-6)}`}`,
+              ),
+              '/disallow-user <番号> で停止します。',
+            ].join('\n')
+          : '承認済みメンバーはいません。'
+        quickReplies = users.slice(0, 13).map((_, index) => `/disallow-user ${index + 1}`)
+      } else {
+        const target = /^\d+$/.test(args[0]) ? users[Number(args[0]) - 1] : undefined
+        if (!target || !this.queue.disallowLineUser(target.userId)) {
+          reply = 'その番号の承認済みメンバーはいません。/disallow-user で確認してください。'
+        } else {
+          await this.unlinkLineRichMenu(target.userId)
+          reply = `${target.displayName ?? `…${target.userId.slice(-6)}`} を停止しました。`
+        }
+      }
     } else {
-      reply = '使い方: /help、/allow-group、/disallow-group、/chat'
+      reply = '使い方: /help、/allow-group、/disallow-group、/chat、/pending-users、/approve-user、/disallow-user'
     }
     const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
     if (token && event.lineReplyToken) {
@@ -758,21 +843,113 @@ export class Inbox extends DurableObject<MuseBindings> {
     })
   }
 
-  async replyToLine(id: string, text: string, quickReplies?: string[]) {
+  // LINE charges Push per recipient, not per bubble: 1:1 costs 1, a group
+  // push costs the member count. The count is cached for an hour; on
+  // fetch failure a stale cache wins, otherwise a conservative fallback
+  // keeps the guard on the safe side.
+  private async lineRecipients(
+    token: string,
+    destination: string,
+    sourceType: string | null | undefined,
+  ): Promise<number> {
+    if (sourceType !== 'group') return 1
+    const cached = this.queue.lineGroupMemberCount(destination)
+    if (cached && Date.now() - cached.updatedAt < 60 * 60_000) return cached.count
+    try {
+      const response = await fetch(
+        `https://api.line.me/v2/bot/group/${encodeURIComponent(destination)}/members/count`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(5000),
+        },
+      )
+      if (response.ok) {
+        const body = (await response.json()) as { count?: number }
+        if (typeof body.count === 'number' && body.count > 0) {
+          this.queue.setLineGroupMemberCount(destination, body.count)
+          return body.count
+        }
+      }
+    } catch {
+      // Fall through to the cache / conservative fallback.
+    }
+    return cached?.count ?? 10
+  }
+
+  // Effective monthly Push count for the guard: the measured consumption
+  // from the LINE quota API (cached 5 minutes) plus local increments
+  // since that measurement, falling back to the local counter when the
+  // API is unreachable. The measured value corrects historical
+  // bubble-based overcounting and group recipient charges alike.
+  private async lineEffectiveCount(
+    token: string,
+    month: string,
+  ): Promise<{ count: number; usage?: number }> {
+    const self = this.queue.linePushCount(month)
+    let quota = this.queue.lineQuota(month)
+    if (!quota || Date.now() - quota.fetchedAt >= 5 * 60_000) {
+      try {
+        const response = await fetch(
+          'https://api.line.me/v2/bot/message/quota/consumption',
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(5000),
+          },
+        )
+        if (response.ok) {
+          const body = (await response.json()) as { totalUsage?: number }
+          if (typeof body.totalUsage === 'number' && body.totalUsage >= 0) {
+            this.queue.setLineQuota(month, body.totalUsage, self)
+            quota = { usage: body.totalUsage, selfAtFetch: self, fetchedAt: Date.now() }
+          }
+        }
+      } catch {
+        // Keep the cached measurement or the local counter.
+      }
+    }
+    if (!quota) return { count: self }
+    return {
+      count: quota.usage + Math.max(0, self - quota.selfAtFetch),
+      usage: quota.usage,
+    }
+  }
+
+  async replyToLine(
+    id: string,
+    text: string,
+    quickReplies?: LineQuickReply[],
+    options: { quote?: boolean; mention?: boolean } = {},
+  ) {
     const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
     if (!token) return { state: 'unconfigured' } as const
     const requestId = id.toLowerCase()
     const month = this.lineMonth()
-    const composed = composeLineMessages(text, quickReplies)
     // The free Reply API token is single-use and lives about a minute;
     // inside 50 seconds we try it first and fall back to Push on a definite
     // rejection. Eligibility is decided from the stored receipt time.
     const peek = this.queue.lineRequest(requestId)
+    const composed = composeLineMessages(text, quickReplies, {
+      // Quote replies are on by default when the incoming message carried
+      // a quoteToken; mention only when requested (tool arg or line-ui).
+      ...(options.quote !== false && peek?.quoteToken
+        ? { quoteToken: peek.quoteToken }
+        : {}),
+      ...(peek?.sourceType === 'group' && peek.senderId
+        ? { mentionUserId: peek.senderId }
+        : {}),
+      mention: options.mention === true,
+    })
     const replyEligible =
       !!peek?.replyToken && Date.now() - peek.receivedAt <= 50_000 &&
       peek.state !== 'replied' && peek.state !== 'sending'
+    const charge = peek
+      ? await this.lineRecipients(token, peek.userId, peek.sourceType)
+      : 1
+    const effective = replyEligible
+      ? { count: 0 }
+      : await this.lineEffectiveCount(token, month)
     const claim = this.queue.claimLineReply(
-      requestId, month, linePushMonthlyLimit, composed.bubbles, replyEligible,
+      requestId, month, linePushMonthlyLimit, charge, replyEligible, effective.count,
     )
     if (claim.state !== 'claimed') return claim
     const startedAt = Date.now()
@@ -795,11 +972,11 @@ export class Inbox extends DurableObject<MuseBindings> {
         return { state: 'replied', id: requestId, latencyMs, monthCount, via: 'reply' } as const
       }
       // Definite rejection (expired/used token): fall through to Push,
-      // re-checking the cap first.
-      const count = this.queue.linePushCount(month)
-      if (count + composed.bubbles > linePushMonthlyLimit) {
+      // re-checking the cap against the measured consumption first.
+      const recount = await this.lineEffectiveCount(token, month)
+      if (recount.count + charge > linePushMonthlyLimit) {
         this.queue.failLineReply(requestId, 'limit_reached')
-        return { state: 'limit_reached', month, count } as const
+        return { state: 'limit_reached', month, count: recount.count } as const
       }
     }
     let response: Response
@@ -823,15 +1000,15 @@ export class Inbox extends DurableObject<MuseBindings> {
       this.queue.failLineReply(requestId, outcome)
       return { state: 'send_failed', outcome } as const
     }
-    const monthCount = this.queue.completeLineReply(requestId, month, latencyMs, composed.bubbles)
-    return { state: 'replied', id: requestId, latencyMs, monthCount, via: 'push' } as const
+    const monthCount = this.queue.completeLineReply(requestId, month, latencyMs, charge)
+    return { state: 'replied', id: requestId, latencyMs, monthCount, via: 'push', charge } as const
   }
 
   async sendLineMessage(
     sendId: string,
     destination: 'group' | 'user',
     text: string,
-    quickReplies?: string[],
+    quickReplies?: LineQuickReply[],
   ) {
     return this.sendLineProactive(sendId, destination, composeLineMessages(text, quickReplies).messages)
   }
@@ -840,7 +1017,7 @@ export class Inbox extends DurableObject<MuseBindings> {
     sendId: string,
     destination: 'group' | 'user',
     cards: LineCard[],
-    quickReplies?: string[],
+    quickReplies?: LineQuickReply[],
   ) {
     return this.sendLineProactive(sendId, destination, cardMessages(cards, quickReplies))
   }
@@ -849,14 +1026,14 @@ export class Inbox extends DurableObject<MuseBindings> {
     sendId: string,
     destination: 'group' | 'user',
     location: LineLocation,
-    quickReplies?: string[],
+    quickReplies?: LineQuickReply[],
   ) {
     return this.sendLineProactive(sendId, destination, locationMessages(location, quickReplies))
   }
 
   // Shared proactive-send discipline: per-destination toggle fail-closed,
   // destination resolved only from the allowlists, idempotency by send ID,
-  // and the shared 180/month push cap charged per bubble.
+  // and the shared 180/month push cap charged per recipient.
   private async sendLineProactive(
     sendId: string,
     destination: 'group' | 'user',
@@ -876,7 +1053,11 @@ export class Inbox extends DurableObject<MuseBindings> {
     if (!to) return { state: 'no_destination' } as const
     const id = sendId.toLowerCase()
     const month = this.lineMonth()
-    const claim = this.queue.claimLineSend(id, to, month, linePushMonthlyLimit, messages.length)
+    const charge = await this.lineRecipients(token, to, destination)
+    const effective = await this.lineEffectiveCount(token, month)
+    const claim = this.queue.claimLineSend(
+      id, to, month, linePushMonthlyLimit, charge, effective.count,
+    )
     if (claim.state !== 'claimed') return claim
     const startedAt = Date.now()
     let response: Response
@@ -897,8 +1078,176 @@ export class Inbox extends DurableObject<MuseBindings> {
       this.queue.failLineReply(id, outcome)
       return { state: 'send_failed', outcome } as const
     }
-    const monthCount = this.queue.completeLineReply(id, month, latencyMs, messages.length)
-    return { state: 'sent', id, latencyMs, monthCount } as const
+    const monthCount = this.queue.completeLineReply(id, month, latencyMs, charge)
+    return { state: 'sent', id, latencyMs, monthCount, charge } as const
+  }
+
+  // Monthly Push usage snapshot for the admin role: local counter,
+  // measured LINE consumption, and the guard's effective count.
+  async getLineQuota() {
+    const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
+    if (!token) return { state: 'unconfigured' } as const
+    const month = this.lineMonth()
+    const effective = await this.lineEffectiveCount(token, month)
+    const groupId = (this.env.LINE_ALLOWED_GROUP_IDS ?? '')
+      .split(',')
+      .map((id) => id.trim())
+      .filter(Boolean)[0]
+    return {
+      state: 'ok',
+      month,
+      limit: linePushMonthlyLimit,
+      localCount: this.queue.linePushCount(month),
+      measuredUsage: effective.usage ?? null,
+      effectiveCount: effective.count,
+      ...(groupId
+        ? { groupRecipients: await this.lineRecipients(token, groupId, 'group') }
+        : {}),
+    } as const
+  }
+
+  // Family rich menu: created once via the admin tool and linked per user
+  // when the owner approves a family member. It is deliberately NOT the
+  // default menu, so the owner's own 1:1 talk stays menu-free.
+  private async linkLineRichMenu(userId: string): Promise<boolean> {
+    const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
+    const richMenuId = this.queue.lineRichMenuId()
+    if (!token || !richMenuId || userId === lineOwnerId(this.env)) return false
+    try {
+      const response = await fetch(
+        `https://api.line.me/v2/bot/user/${encodeURIComponent(userId)}/richmenu/${encodeURIComponent(richMenuId)}`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(5000),
+        },
+      )
+      return response.ok
+    } catch {
+      return false
+    }
+  }
+
+  private async unlinkLineRichMenu(userId: string): Promise<boolean> {
+    const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
+    if (!token) return false
+    try {
+      const response = await fetch(
+        `https://api.line.me/v2/bot/user/${encodeURIComponent(userId)}/richmenu`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(5000),
+        },
+      )
+      return response.ok
+    } catch {
+      return false
+    }
+  }
+
+  async setupLineRichMenu() {
+    const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
+    if (!token) return { state: 'unconfigured' } as const
+    const name = 'muse-family-menu-v1'
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    }
+    const labels: [string, string][] = [
+      ['買い物リスト', '買い物リストを見せて'],
+      ['今日の予定', '今日の予定を教えて'],
+      ['天気', '今日の天気を教えて'],
+      ['調べもの', '調べものをしたい'],
+      ['家族へ連絡', '家族へ連絡したい'],
+      ['ヘルプ', '/help'],
+    ]
+    const areas = labels.map(([label, text], index) => ({
+      bounds: {
+        x: (index % 3) * 833 + (index % 3 === 2 ? 1 : 0),
+        y: Math.floor(index / 3) * 843,
+        width: index % 3 === 1 ? 834 : 833,
+        height: 843,
+      },
+      action: { type: 'message', label, text },
+    }))
+    let richMenuId: string
+    try {
+      const created = await fetch('https://api.line.me/v2/bot/richmenu', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          size: { width: 2500, height: 1686 },
+          selected: true,
+          name,
+          chatBarText: 'メニュー',
+          areas,
+        }),
+        signal: AbortSignal.timeout(10000),
+      })
+      if (!created.ok) {
+        return { state: 'send_failed', outcome: 'line_http_' + created.status } as const
+      }
+      richMenuId = ((await created.json()) as { richMenuId: string }).richMenuId
+      const binary = atob(lineRichMenuImageBase64)
+      const bytes = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+      const uploaded = await fetch(
+        `https://api-data.line.me/v2/bot/richmenu/${encodeURIComponent(richMenuId)}/content`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'image/jpeg' },
+          body: bytes,
+          signal: AbortSignal.timeout(15000),
+        },
+      )
+      if (!uploaded.ok) {
+        return { state: 'send_failed', outcome: 'line_http_' + uploaded.status } as const
+      }
+    } catch {
+      return { state: 'send_failed', outcome: 'network_error' } as const
+    }
+    const previousId = this.queue.lineRichMenuId()
+    this.queue.setLineRichMenuId(richMenuId)
+    // Link already-approved family members to the new menu, then remove
+    // superseded menus with the same name (never the default menu: this
+    // menu is per-user only, and the owner is excluded).
+    let linked = 0
+    for (const user of this.queue.listLineDynamicUsers()) {
+      if (user.allowed === 1 && (await this.linkLineRichMenu(user.userId))) linked++
+    }
+    try {
+      const list = await fetch('https://api.line.me/v2/bot/richmenu/list', {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(5000),
+      })
+      if (list.ok) {
+        const body = (await list.json()) as {
+          richmenus?: { richMenuId: string; name: string }[]
+        }
+        for (const menu of body.richmenus ?? []) {
+          if (menu.name === name && menu.richMenuId !== richMenuId) {
+            await fetch(
+              `https://api.line.me/v2/bot/richmenu/${encodeURIComponent(menu.richMenuId)}`,
+              {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${token}` },
+                signal: AbortSignal.timeout(5000),
+              },
+            ).catch(() => undefined)
+          }
+        }
+      }
+    } catch {
+      // Old-menu cleanup is best-effort.
+    }
+    return {
+      state: 'ok',
+      richMenuId,
+      replaced: previousId !== undefined && previousId !== richMenuId,
+      linkedUsers: linked,
+      defaultMenu: false,
+    } as const
   }
 
   breakerStatus() {

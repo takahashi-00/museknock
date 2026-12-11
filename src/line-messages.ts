@@ -18,6 +18,23 @@ export type LineLocation = {
   longitude: number
 }
 
+// Quick-reply button: a plain string sends that text as a message; the
+// object form selects a LINE action (postback stays silent in the talk,
+// datetimepicker/camera/location open the native pickers).
+export type LineQuickReply =
+  | string
+  | {
+      label: string
+      type?: 'message' | 'postback' | 'datetimepicker' | 'camera' | 'cameraRoll' | 'location'
+      text?: string
+      data?: string
+      displayText?: string
+      mode?: 'date' | 'time' | 'datetime'
+      initial?: string
+      min?: string
+      max?: string
+    }
+
 export const lineMaxBubbles = 5
 export const lineMaxTextChars = 5000
 
@@ -44,20 +61,66 @@ export function splitLineText(
   return bubbles
 }
 
-export function quickReplyObject(labels: string[] | undefined) {
-  const items = [...new Set((labels ?? []).map((label) => label.trim()).filter(Boolean))]
-    .slice(0, 13)
-    .map((label) => {
-      const clipped = label.slice(0, 20)
+function quickReplyAction(item: LineQuickReply): LineMessage | null {
+  if (typeof item === 'string') {
+    const label = item.trim()
+    if (!label) return null
+    return { type: 'message', label: label.slice(0, 20), text: label.slice(0, 300) }
+  }
+  const label = item.label?.trim()
+  if (!label) return null
+  const clipped = label.slice(0, 20)
+  switch (item.type ?? 'message') {
+    case 'postback':
+      if (!item.data) return null
       return {
-        type: 'action',
-        action: { type: 'message', label: clipped, text: label.slice(0, 300) },
+        type: 'postback',
+        label: clipped,
+        data: item.data.slice(0, 300),
+        ...(item.displayText ? { displayText: item.displayText.slice(0, 300) } : {}),
       }
-    })
-  return items.length ? { items } : undefined
+    case 'datetimepicker':
+      if (!item.data) return null
+      return {
+        type: 'datetimepicker',
+        label: clipped,
+        data: item.data.slice(0, 300),
+        mode: item.mode ?? 'datetime',
+        ...(item.initial ? { initial: item.initial } : {}),
+        ...(item.min ? { min: item.min } : {}),
+        ...(item.max ? { max: item.max } : {}),
+      }
+    case 'camera':
+      return { type: 'camera', label: clipped }
+    case 'cameraRoll':
+      return { type: 'cameraRoll', label: clipped }
+    case 'location':
+      return { type: 'location', label: clipped }
+    default:
+      return {
+        type: 'message',
+        label: clipped,
+        text: (item.text ?? label).slice(0, 300),
+      }
+  }
 }
 
-function withQuickReply(messages: LineMessage[], labels: string[] | undefined): LineMessage[] {
+export function quickReplyObject(items: LineQuickReply[] | undefined) {
+  const seen = new Set<string>()
+  const actions: LineMessage[] = []
+  for (const item of items ?? []) {
+    const action = quickReplyAction(item)
+    if (!action) continue
+    const key = JSON.stringify(action)
+    if (seen.has(key)) continue
+    seen.add(key)
+    actions.push({ type: 'action', action })
+    if (actions.length >= 13) break
+  }
+  return actions.length ? { items: actions } : undefined
+}
+
+function withQuickReply(messages: LineMessage[], labels: LineQuickReply[] | undefined): LineMessage[] {
   const quickReply = quickReplyObject(labels)
   if (!quickReply || !messages.length) return messages
   const copy = messages.map((message) => ({ ...message }))
@@ -65,7 +128,7 @@ function withQuickReply(messages: LineMessage[], labels: string[] | undefined): 
   return copy
 }
 
-export function textMessages(text: string, quickReplies?: string[]): LineMessage[] {
+export function textMessages(text: string, quickReplies?: LineQuickReply[]): LineMessage[] {
   const bubbles = splitLineText(text).map((bubble) => ({ type: 'text', text: bubble }))
   return withQuickReply(bubbles, quickReplies)
 }
@@ -113,7 +176,7 @@ function flexBubble(card: LineCard): LineMessage {
   return bubble
 }
 
-export function cardMessages(cards: LineCard[], quickReplies?: string[]): LineMessage[] {
+export function cardMessages(cards: LineCard[], quickReplies?: LineQuickReply[]): LineMessage[] {
   const bubbles = cards.slice(0, 12).map(flexBubble)
   const message: LineMessage = {
     type: 'flex',
@@ -124,7 +187,7 @@ export function cardMessages(cards: LineCard[], quickReplies?: string[]): LineMe
   return withQuickReply([message], quickReplies)
 }
 
-export function locationMessages(location: LineLocation, quickReplies?: string[]): LineMessage[] {
+export function locationMessages(location: LineLocation, quickReplies?: LineQuickReply[]): LineMessage[] {
   return withQuickReply(
     [
       {
@@ -192,53 +255,134 @@ function parseLocation(value: Record<string, unknown>): LineLocation | null {
   }
 }
 
-function parseQuickReplies(value: unknown): string[] | undefined {
+const quickReplyTypes = ['message', 'postback', 'datetimepicker', 'camera', 'cameraRoll', 'location']
+
+function parseQuickReplies(value: unknown): LineQuickReply[] | undefined {
   if (!Array.isArray(value)) return undefined
-  const labels = value.filter((item): item is string => typeof item === 'string')
-  return labels.length ? labels : undefined
+  const items: LineQuickReply[] = []
+  for (const item of value) {
+    if (typeof item === 'string') {
+      if (item.trim()) items.push(item)
+    } else if (isRecord(item) && typeof item.label === 'string' && item.label.trim()) {
+      const type = typeof item.type === 'string' && quickReplyTypes.includes(item.type)
+        ? (item.type as Exclude<LineQuickReply, string>['type'])
+        : undefined
+      const entry: Exclude<LineQuickReply, string> = { label: item.label, ...(type ? { type } : {}) }
+      for (const field of ['text', 'data', 'displayText', 'initial', 'min', 'max'] as const) {
+        if (typeof item[field] === 'string') entry[field] = item[field] as string
+      }
+      if (item.mode === 'date' || item.mode === 'time' || item.mode === 'datetime') {
+        entry.mode = item.mode
+      }
+      items.push(entry)
+    }
+  }
+  return items.length ? items : undefined
+}
+
+function parseSticker(value: Record<string, unknown>): LineMessage | null {
+  const id = (raw: unknown) =>
+    typeof raw === 'number' && Number.isInteger(raw) && raw >= 0
+      ? String(raw)
+      : typeof raw === 'string' && /^\d{1,20}$/.test(raw)
+        ? raw
+        : null
+  const packageId = id(value.packageId)
+  const stickerId = id(value.stickerId)
+  if (!packageId || !stickerId) return null
+  return { type: 'sticker', packageId, stickerId }
+}
+
+export type ComposeOptions = {
+  // Quote the message being answered (first text bubble only; LINE accepts
+  // quoteToken on text/textV2 messages).
+  quoteToken?: string
+  // @mention this user at the head of the first text bubble (group replies).
+  mentionUserId?: string
 }
 
 export type ComposedReply = {
   messages: LineMessage[]
-  // Bubble count charged against the push quota when sent via Push API.
   bubbles: number
+}
+
+// Attach quote/mention to the first text bubble. Mention converts it to
+// textV2 with a {sender} placeholder; braces in the body are escaped so
+// they cannot be mistaken for placeholders.
+function applyQuoteMention(messages: LineMessage[], options: ComposeOptions): LineMessage[] {
+  if (!options.quoteToken && !options.mentionUserId) return messages
+  const copy = messages.map((message) => ({ ...message }))
+  let index = copy.findIndex((message) => message.type === 'text')
+  if (index === -1) {
+    if (!options.mentionUserId || copy.length >= lineMaxBubbles) return copy
+    copy.unshift({ type: 'text', text: '' })
+    index = 0
+  }
+  const first = copy[index]
+  if (options.mentionUserId) {
+    const body = String(first.text ?? '')
+      .replace(/\{/g, '{{')
+      .replace(/\}/g, '}}')
+      .slice(0, lineMaxTextChars - 16)
+    first.type = 'textV2'
+    first.text = body ? `{sender}\n${body}` : '{sender}'
+    first.substitution = {
+      sender: { type: 'mention', mentionee: { type: 'user', userId: options.mentionUserId } },
+    }
+  }
+  if (options.quoteToken) first.quoteToken = options.quoteToken
+  return copy
 }
 
 // Compose the LINE messages for a reply/proactive text. A single
 // ```line-ui fenced JSON block in the text is rendered as rich messages
-// (cards / location / quick replies) and removed from the plain text.
+// (cards / location / sticker / quick replies) and removed from the plain
+// text. The block may also carry "mention": true (mention the sender,
+// group replies) and "quote": false (suppress the default quote).
 // Any parse or validation failure leaves the original text untouched so a
 // reply is never lost to a malformed block.
 export function composeLineMessages(
   text: string,
-  quickReplies?: string[],
+  quickReplies?: LineQuickReply[],
+  options: ComposeOptions & { mention?: boolean } = {},
 ): ComposedReply {
   const match = text.match(lineUiBlock)
-  if (!match) {
-    const messages = textMessages(text, quickReplies)
-    return { messages, bubbles: messages.length }
-  }
   let rich: LineMessage[] | null = null
-  let blockQuickReplies: string[] | undefined
-  try {
-    const parsed: unknown = JSON.parse(match[1])
-    if (isRecord(parsed)) {
-      blockQuickReplies = parseQuickReplies(parsed.quickReplies ?? parsed.items)
-      if (parsed.type === 'cards') {
-        const cards = parseCards(parsed.cards)
-        if (cards) rich = cardMessages(cards)
-      } else if (parsed.type === 'location') {
-        const location = parseLocation(parsed)
-        if (location) rich = locationMessages(location)
-      } else if (parsed.type === 'quickReplies') {
-        rich = []
+  let blockQuickReplies: LineQuickReply[] | undefined
+  let blockMention = false
+  let blockQuote: boolean | undefined
+  if (match) {
+    try {
+      const parsed: unknown = JSON.parse(match[1])
+      if (isRecord(parsed)) {
+        blockQuickReplies = parseQuickReplies(parsed.quickReplies ?? parsed.items)
+        blockMention = parsed.mention === true
+        if (typeof parsed.quote === 'boolean') blockQuote = parsed.quote
+        if (parsed.type === 'cards') {
+          const cards = parseCards(parsed.cards)
+          if (cards) rich = cardMessages(cards)
+        } else if (parsed.type === 'location') {
+          const location = parseLocation(parsed)
+          if (location) rich = locationMessages(location)
+        } else if (parsed.type === 'sticker') {
+          const sticker = parseSticker(parsed)
+          if (sticker) rich = [sticker]
+        } else if (parsed.type === 'quickReplies') {
+          rich = []
+        }
       }
+    } catch {
+      rich = null
     }
-  } catch {
-    rich = null
   }
-  if (rich === null) {
-    const messages = textMessages(text, quickReplies)
+  const composeOptions: ComposeOptions = {
+    ...(options.quoteToken && blockQuote !== false ? { quoteToken: options.quoteToken } : {}),
+    ...((options.mention || blockMention) && options.mentionUserId
+      ? { mentionUserId: options.mentionUserId }
+      : {}),
+  }
+  if (!match || rich === null) {
+    const messages = applyQuoteMention(textMessages(text, quickReplies), composeOptions)
     return { messages, bubbles: messages.length }
   }
   const plain = text.replace(match[0], '').replace(/\n{3,}/g, '\n\n').trim()
@@ -251,6 +395,9 @@ export function composeLineMessages(
         text: bubble,
       }))
     : []
-  const messages = withQuickReply([...textBubbles, ...rich].slice(0, lineMaxBubbles), labels)
+  const messages = applyQuoteMention(
+    withQuickReply([...textBubbles, ...rich].slice(0, lineMaxBubbles), labels),
+    composeOptions,
+  )
   return { messages, bubbles: messages.length }
 }
