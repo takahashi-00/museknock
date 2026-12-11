@@ -139,30 +139,6 @@ export function locationMessages(location: LineLocation, quickReplies?: string[]
   )
 }
 
-// Append a delivery tag ([Reply] / [Push N/180]) to the last text bubble,
-// adding a tag-only bubble when there is none and room remains.
-export function withDeliveryTag(messages: LineMessage[], tag: string): LineMessage[] {
-  const copy = messages.map((message) => ({ ...message }))
-  for (let i = copy.length - 1; i >= 0; i--) {
-    if (copy[i].type === 'text' && typeof copy[i].text === 'string') {
-      const text = copy[i].text as string
-      const tagged = text ? `${text}\n${tag}` : tag
-      copy[i] = {
-        ...copy[i],
-        text: tagged.length <= lineMaxTextChars ? tagged : text.slice(0, lineMaxTextChars - tag.length - 2) + '…\n' + tag,
-      }
-      return copy
-    }
-  }
-  if (copy.length < lineMaxBubbles) {
-    // Keep any quick reply on the final bubble.
-    const quickReply = copy[copy.length - 1]?.quickReply
-    if (quickReply) delete copy[copy.length - 1].quickReply
-    copy.push({ type: 'text', text: tag, ...(quickReply ? { quickReply } : {}) })
-  }
-  return copy
-}
-
 const lineUiBlock = /```line-ui[ \t]*\r?\n([\s\S]*?)\r?\n```/
 
 function isRecord(value: unknown): value is Record<string, unknown> {

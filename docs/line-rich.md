@@ -26,8 +26,7 @@ tool (`reply_to_line`).
 
 - **Reply/Push auto-switch**: replies within ~50 seconds of receipt use
   the free Reply API; later replies (or a rejected reply token) use Push.
-  The last bubble is tagged `[Reply]` or `[Push N/180]`. Only Push
-  bubbles count against the monthly cap.
+  Only Push bubbles count against the monthly cap.
 - **Long text** is split into up to 5 bubbles of 5000 chars
   (`reply_to_line` / `send_line_message` accept up to 24500 chars).
 - **Quick replies**: pass `quickReplies: ["はい", "いいえ"]` to

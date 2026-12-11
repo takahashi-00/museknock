@@ -114,11 +114,11 @@ test('1:1 message starts loading and a fast reply uses the free Reply API', asyn
   assert.ok(replyCall)
   assert.equal(replyCall.body.replyToken, 'token-K1')
   const messages = replyCall.body.messages as Record<string, unknown>[]
-  assert.equal(messages[0].text, 'やあ\n[Reply]')
+  assert.equal(messages[0].text, 'やあ')
   assert.ok(messages[0].quickReply)
 })
 
-test('stale reply token falls back to Push with quota tag and bubble counting', async (t) => {
+test('stale reply token falls back to Push with bubble counting', async (t) => {
   const calls: LineCall[] = []
   const worker = await startConfiguredWorker(lineOutbound(calls), secrets)
   t.after(() => worker.close())
@@ -139,7 +139,7 @@ test('stale reply token falls back to Push with quota tag and bubble counting', 
   assert.ok(push)
   const messages = push.body.messages as Record<string, unknown>[]
   assert.equal(messages.length, 2)
-  assert.match(String(messages[1].text), /\[Push 2\/180\]$/)
+  assert.equal(messages[1].text, 'あ'.repeat(1000))
 })
 
 test('group messages carry the sender display name', async (t) => {

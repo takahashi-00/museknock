@@ -12,7 +12,6 @@ import {
   composeLineMessages,
   locationMessages,
   textMessages,
-  withDeliveryTag,
   type LineCard,
   type LineLocation,
   type LineMessage,
@@ -782,7 +781,7 @@ export class Inbox extends DurableObject<MuseBindings> {
       try {
         response = await this.linePost(token, 'reply', {
           replyToken: claim.request.replyToken,
-          messages: withDeliveryTag(composed.messages, '[Reply]'),
+          messages: composed.messages,
         })
       } catch {
         // Unknown outcome: the reply may have landed. Do not fall back to
@@ -803,7 +802,6 @@ export class Inbox extends DurableObject<MuseBindings> {
         return { state: 'limit_reached', month, count } as const
       }
     }
-    const countBefore = this.queue.linePushCount(month)
     let response: Response
     try {
       response = await this.linePost(
@@ -811,10 +809,7 @@ export class Inbox extends DurableObject<MuseBindings> {
         'push',
         {
           to: claim.request.userId,
-          messages: withDeliveryTag(
-            composed.messages,
-            `[Push ${countBefore + composed.bubbles}/${linePushMonthlyLimit}]`,
-          ),
+          messages: composed.messages,
         },
         requestId,
       )
