@@ -491,6 +491,18 @@ export class Inbox extends DurableObject<MuseBindings> {
     this.queue.noteLinePendingUser(userId, displayName, source, groupId)
   }
 
+  // Auto-approval for a member of an allowed group who just spoke
+  // there: no owner step, rich menu linked immediately. A member the
+  // owner stopped with /disallow-user is never re-approved this way.
+  async autoApproveLineGroupMember(
+    userId: string,
+    displayName: string | undefined,
+  ): Promise<boolean> {
+    if (!this.queue.autoApproveLineUser(userId, displayName)) return false
+    await this.linkLineRichMenu(userId)
+    return true
+  }
+
   // Owner-only LINE commands, answered through the free Reply API and
   // never forwarded to Muse. Runs at most once per webhook event.
   private async handleLineCommand(
@@ -576,7 +588,7 @@ export class Inbox extends DurableObject<MuseBindings> {
       const pending = this.queue.listLinePendingUsers()
       if (!pending.length) {
         reply =
-          '承認待ちのメンバーはいません。家族が友だち追加・グループ参加・グループで発言すると、ここに表示されます。'
+          '承認待ちのメンバーはいません。家族が友だち追加・グループ参加すると、ここに表示されます（許可グループで発言した家族は自動で使えるようになります）。'
       } else {
         const sourceLabel = (source: string) =>
           source === 'follow'

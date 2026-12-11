@@ -148,7 +148,7 @@ test('LINE retains message text and omits provider credentials and reply capabil
   }
 })
 
-test('LINE group messages need a listed group and a listed sender', async (t) => {
+test('LINE group messages need a listed group; unlisted members auto-approve', async (t) => {
   const groupEvent = (groupId: string, userId: string) =>
     JSON.stringify({
       events: [
@@ -166,7 +166,8 @@ test('LINE group messages need a listed group and a listed sender', async (t) =>
   const dropped = groupEvent('G1', 'U1')
   assert.equal((await post(plain.url, 'line', dropped, lineHeaders(dropped))).status, 200)
   assert.equal((await plain.storedEvents()).length, 0)
-  // Listed group + listed sender: queued. Unlisted sender in a listed group: dropped.
+  // Listed group + listed sender: queued. Unlisted member of a listed
+  // group: auto-approved (group membership is the credential) and queued.
   const configured = await startConfiguredWorker(undefined, {
     ...secrets,
     LINE_ALLOWED_GROUP_IDS: 'G1',
@@ -177,7 +178,7 @@ test('LINE group messages need a listed group and a listed sender', async (t) =>
   assert.equal((await configured.storedEvents()).length, 1)
   const stranger = groupEvent('G1', 'U9')
   assert.equal((await post(configured.url, 'line', stranger, lineHeaders(stranger))).status, 200)
-  assert.equal((await configured.storedEvents()).length, 1)
+  assert.equal((await configured.storedEvents()).length, 2)
   // Capture mode forwards any group message and marks it.
   const capturing = await startConfiguredWorker(undefined, {
     ...secrets,

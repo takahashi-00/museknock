@@ -275,11 +275,14 @@ export async function line(
   // messages are forwarded from any group so an unlisted group can be
   // allowed from inside it; the Inbox intercepts them before delivery.
   // follow/memberJoined events never reach Muse: they only record the
-  // user as pending until the owner approves them with /approve-user.
-  // The same applies to a non-allowlisted sender speaking in an allowed
-  // group: recorded as pending (with display name), never forwarded and
-  // never answered, so a family member only has to say one word in the
-  // group to show up in /pending-users.
+  // user as pending until the owner approves them with /approve-user
+  // (anyone can add the official account as a friend, so follow alone
+  // proves nothing). Speaking in an allowed group is different: group
+  // membership is the credential, so a non-allowlisted sender there is
+  // auto-approved on the spot (dynamic allowlist + rich menu link, no
+  // owner step) and that very message is forwarded like any approved
+  // member's. A member stopped with /disallow-user is never
+  // auto-approved again; the stored decision wins.
   const allowed = idList(env.LINE_ALLOWED_USER_IDS)
   const allowedGroups = idList(env.LINE_ALLOWED_GROUP_IDS)
   const captureGroups = (env.LINE_CAPTURE_GROUPS ?? '') === '1'
@@ -361,11 +364,54 @@ export async function line(
     const isPostback = event.type === 'postback' && !!event.postback
     const message = event.message
     if (!isPostback && (event.type !== 'message' || !message)) continue
-    const senderAllowed = await userAllowed(source?.userId)
+    let senderAllowed = await userAllowed(source?.userId)
     const command =
       !isPostback &&
       message!.type === 'text' && source?.userId !== undefined && source.userId === owner &&
       isLineCommand(message!.text)
+
+    // Auto-approval: a message from a non-allowlisted member of an
+    // allowed group approves them immediately (unless the owner
+    // stopped them before), so family members can use Muse and the
+    // LIFF mini app with no approval step. The message itself then
+    // flows through the normal forwarding rules below.
+    if (
+      !isPostback &&
+      !senderAllowed &&
+      source?.type === 'group' &&
+      source.groupId &&
+      source.userId &&
+      source.userId !== owner &&
+      !allowed.has(source.userId) &&
+      (await groupAllowed(source.groupId))
+    ) {
+      // A stored decision (approved or stopped) needs no action; in
+      // particular a stopped member must not be re-approved.
+      let decided = false
+      try {
+        decided = (await inbox.lineUserDynamic(source.userId)) !== undefined
+      } catch {
+        // Fall through; autoApproveLineUser re-checks atomically.
+      }
+      let displayName: string | undefined
+      if (!decided && token) {
+        displayName = await profileDisplayName(
+          token,
+          `https://api.line.me/v2/bot/group/${encodeURIComponent(source.groupId)}/member/${encodeURIComponent(source.userId)}`,
+        )
+      }
+      try {
+        if (
+          !decided &&
+          (await inbox.autoApproveLineGroupMember(source.userId, displayName))
+        ) {
+          senderAllowed = true
+        }
+      } catch {
+        // Auto-approval is best-effort; never fail the webhook. The
+        // message stays unforwarded and the next one retries.
+      }
+    }
 
     // Message types forwarded per surface. Images stay 1:1 (attached to
     // the Muse turn); audio is transcribed to text on both surfaces.
@@ -391,22 +437,7 @@ export async function line(
           (message!.mention?.mentionees ?? []).some((mentionee) => mentionee.isSelf === true)
       }
     }
-    if (!forward) {
-      // Family detection from group speech: a non-allowlisted sender in
-      // an allowed group is noted as pending only. No forwarding, no
-      // reply; approval stays with the owner's /approve-user command.
-      if (
-        !isPostback &&
-        source?.type === 'group' &&
-        source.groupId &&
-        source.userId &&
-        !senderAllowed &&
-        (await groupAllowed(source.groupId))
-      ) {
-        await notePending(source.userId, 'groupMessage', source.groupId)
-      }
-      continue
-    }
+    if (!forward) continue
 
     const { webhookEventId, replyToken, ...rest } = event
     const forwarded: Record<string, unknown> = { ...rest }

@@ -726,10 +726,11 @@ export class DeliveryQueue {
   // Dynamic user allowlist managed by the owner's /approve-user and
   // /disallow-user LINE commands. A stored row decides; users without a
   // row fall back to the LINE_ALLOWED_USER_IDS environment list. Family
-  // members detected via follow/memberJoined events or by speaking in an
-  // allowed group sit in line_pending_users until the owner approves
-  // them; approval also links the family rich menu (handled by the
-  // Inbox).
+  // members detected via follow/memberJoined events sit in
+  // line_pending_users until the owner approves them; speaking in an
+  // allowed group auto-approves instead (group membership is the
+  // credential), unless a stored row already stopped them. Approval
+  // also links the family rich menu (handled by the Inbox).
   lineUserDynamic(userId: string): boolean | undefined {
     const row = this.sql
       .exec<{ allowed: number }>(
@@ -808,6 +809,29 @@ export class DeliveryQueue {
         userId, pending.displayName, Date.now(),
       )
       return pending
+    })
+  }
+
+  // Auto-approval for a sender proven to be a member of an allowed
+  // group. A stored dynamic row always wins: an already-approved member
+  // is a no-op and a /disallow-user-stopped member stays stopped.
+  // Returns true only when this call newly approved the user.
+  autoApproveLineUser(userId: string, displayName: string | undefined): boolean {
+    return this.storage.transactionSync(() => {
+      if (this.lineUserDynamic(userId) !== undefined) return false
+      const pending = this.sql
+        .exec<{ displayName: string | null }>(
+          'SELECT displayName FROM line_pending_users WHERE userId = ?',
+          userId,
+        )
+        .toArray()[0]
+      this.sql.exec('DELETE FROM line_pending_users WHERE userId = ?', userId)
+      this.sql.exec(
+        `INSERT INTO line_dynamic_users (userId, displayName, allowed, updatedAt)
+         VALUES (?, ?, 1, ?)`,
+        userId, displayName ?? pending?.displayName ?? null, Date.now(),
+      )
+      return true
     })
   }
 

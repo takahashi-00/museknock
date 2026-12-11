@@ -47,16 +47,19 @@ and the group recipient charge.
 - **Dynamic group allowlist**: the owner's `/allow-group` and
   `/disallow-group` commands store a per-group decision in the Worker
   that overrides `LINE_ALLOWED_GROUP_IDS`.
-- **Family member detection**: `follow` and `memberJoined` events record
-  the user (with display name) in a pending list, and so does a message
-  from a non-allowlisted sender in an allowed group (display name from
-  the Group Member Profile API) — a family member only has to say one
-  word in the group to appear in `/pending-users`. Nothing is forwarded
-  or answered for them until the owner approves with `/approve-user`;
-  approval adds them to the dynamic user allowlist (overriding
-  `LINE_ALLOWED_USER_IDS`) and links the family rich menu to them.
-  `/disallow-user` stops them again and unlinks the menu (and speaking
-  in the group afterwards does not re-add them to the pending list).
+- **Family member detection and auto-approval**: speaking in an
+  allowed group auto-approves a non-allowlisted member on the spot —
+  group membership is the credential, so family members need no
+  approval step. Auto-approval adds them to the dynamic user allowlist
+  (overriding `LINE_ALLOWED_USER_IDS`, display name from the Group
+  Member Profile API), links the family rich menu, and that very
+  message is forwarded like any approved member's; the LIFF mini app
+  opens for them too, since it uses the same allowlist. `follow` and
+  `memberJoined` events still only record the user in a pending list
+  for the owner's `/approve-user` (anyone can add the official account
+  as a friend, so follow alone proves nothing). `/disallow-user` stops
+  a member and unlinks the menu; a stopped member speaking in the
+  group again is never auto-approved back.
 
 ## Replies
 
@@ -116,7 +119,8 @@ destination resolved only from the allowlists, UUID idempotency key,
 2500x1686 JPEG embedded in `src/line-rich-menu-image.ts`) and uploads
 its image. It is **never set as the default menu**; it is linked per
 user to the owner (on setup) and to approved family members (on
-`/approve-user`, and re-linked on setup). `/disallow-user` unlinks.
+`/approve-user` or auto-approval from group speech, and re-linked on
+setup). `/disallow-user` unlinks.
 Superseded menus with the same name are deleted after re-linking.
 
 ## LIFF mini app: family shopping list
