@@ -20,6 +20,8 @@ export type WorkerEnv = {
     LINE_CAPTURE_GROUPS?: string
     LINE_PROACTIVE_GROUP?: string
     LINE_PROACTIVE_USER?: string
+    LINE_GROUP_MENTION_ONLY?: string
+    LINE_OWNER_USER_ID?: string
     TWILIO_AUTH_TOKEN?: string
     TELEGRAM_WEBHOOK_SECRET?: string
     WECOM_TOKEN?: string

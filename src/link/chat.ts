@@ -13,6 +13,8 @@ import {
 
 export type Vm = { noiseHost: string; vmId: string; vmToken: string }
 
+export type ChatImage = { mimeType: string; filename: string; dataBase64: string }
+
 const controlStream = 1
 const lookupStream = 2
 const postStream = 3
@@ -114,6 +116,7 @@ export async function sendOverLink(
   sessionId: string,
   message: string,
   signal: AbortSignal,
+  images: ChatImage[] = [],
 ): Promise<Outcome> {
   let failure: Outcome = 'not_sent'
   try {
@@ -183,6 +186,21 @@ export async function sendOverLink(
             output_modality: 'text',
             device_id: nodeId,
             session_id: sessionId,
+            // With images attached Muse reads the items array and ignores
+            // the top-level message, so the text rides along as an item.
+            ...(images.length
+              ? {
+                  items: [
+                    { type: 'text', text: message },
+                    ...images.map((image) => ({
+                      type: 'image',
+                      mime_type: image.mimeType,
+                      filename: image.filename,
+                      data_base64: image.dataBase64,
+                    })),
+                  ],
+                }
+              : {}),
           }),
         )
         if (body.length <= 64 * 1024) {
@@ -260,11 +278,12 @@ export async function sendSideChat(
   nodeId: string,
   sessionId: string,
   message: string,
+  images: ChatImage[] = [],
 ): Promise<Outcome> {
   if (!nodeId || !sideChatId.test(sessionId)) return 'not_sent'
   try {
     return await withLink(vm, 75_000, (socket, signal) =>
-      sendOverLink(socket, nodeId, sessionId, message, signal),
+      sendOverLink(socket, nodeId, sessionId, message, signal, images),
     )
   } catch {
     return 'not_sent'

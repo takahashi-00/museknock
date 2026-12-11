@@ -7,6 +7,17 @@ import { createCircuitBreaker } from './circuit-breaker.ts'
 import { CredentialStore, CredentialStoreError } from './credential-store.ts'
 import { pollDiscord, type DiscordCheckpoint } from './discord.ts'
 import { sendSideChat, sideChatExists, type Vm } from './link/chat.ts'
+import {
+  cardMessages,
+  composeLineMessages,
+  locationMessages,
+  textMessages,
+  withDeliveryTag,
+  type LineCard,
+  type LineLocation,
+  type LineMessage,
+} from './line-messages.ts'
+import { isLineCommand, lineOwnerId } from './providers/line.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
@@ -20,6 +31,8 @@ export type MuseBindings = MuseDeviceBindings & {
   LINE_ALLOWED_GROUP_IDS?: string
   LINE_PROACTIVE_GROUP?: string
   LINE_PROACTIVE_USER?: string
+  LINE_GROUP_MENTION_ONLY?: string
+  LINE_OWNER_USER_ID?: string
   DISCORD_CHANNEL_ID?: string
   DISCORD_BOT_TOKEN?: string
   BLUESKY_DID?: string
@@ -380,39 +393,170 @@ export class Inbox extends DurableObject<MuseBindings> {
   async enqueue(event: HookEvent) {
     if (!this.credentialStorageReady) return { credentialStorageUnavailable: true } as const
     if (!this.device || this.ctx.storage.kv.get(`rejected:${this.pairing}`)) return { missingDevice: true } as const
-    const receipt = this.queue.enqueue(event)
-    if ('id' in receipt && event.source === 'line') {
-      // Remember where a reply to this delivery must go. The notification text
-      // is the original LINE event JSON; the provider already ran the allowlist.
-      try {
-        const original = JSON.parse(event.text) as {
+    // LINE events carry the original event JSON as text; the provider has
+    // already run the allowlist. Parse once for command interception, chat
+    // routing, and the reply destination record.
+    let lineEvent:
+      | {
           source?: { type?: string; userId?: string; groupId?: string }
           timestamp?: number
+          message?: { type?: string; text?: string }
         }
-        // The reply destination is the user (1:1) or the group the message
-        // came from; the store keeps it in the request record's userId slot.
-        const destination =
-          original.source?.type === 'group'
-            ? original.source.groupId
-            : original.source?.type === 'user'
-              ? original.source.userId
-              : undefined
-        if (destination) {
-          this.queue.recordLineRequest(
-            receipt.id,
-            destination,
-            original.timestamp ?? Date.now(),
-          )
-        }
+      | undefined
+    if (event.source === 'line') {
+      try {
+        lineEvent = JSON.parse(event.text)
       } catch {
         // Non-JSON LINE text has no resolvable destination; it cannot be answered.
       }
+    }
+    if (lineEvent && lineEvent.source?.userId === lineOwnerId(this.env) &&
+        isLineCommand(lineEvent.message?.text)) {
+      return this.handleLineCommand(event, lineEvent)
+    }
+    if (lineEvent) {
+      const scope =
+        lineEvent.source?.type === 'group' && lineEvent.source.groupId
+          ? `group:${lineEvent.source.groupId}`
+          : 'user'
+      const route = this.queue.lineChatRoute(scope)
+      if (route) event = { ...event, sideChatName: route }
+    }
+    const receipt = this.queue.enqueue(event)
+    if ('id' in receipt && lineEvent) {
+      // The reply destination is the user (1:1) or the group the message
+      // came from; the store keeps it in the request record's userId slot.
+      const destination =
+        lineEvent.source?.type === 'group'
+          ? lineEvent.source.groupId
+          : lineEvent.source?.type === 'user'
+            ? lineEvent.source.userId
+            : undefined
+      if (destination) {
+        this.queue.recordLineRequest(
+          receipt.id,
+          destination,
+          lineEvent.timestamp ?? Date.now(),
+          event.lineReplyToken,
+          lineEvent.source?.type,
+          lineEvent.source?.userId,
+        )
+      }
+      if (event.lineImage) this.queue.storeLineImage(receipt.id, event.lineImage)
     }
     if ('state' in receipt && receipt.state === 'queued') {
       const alarm = await this.ctx.storage.getAlarm()
       if (alarm === null || !receipt.duplicate) {
         const next = this.nextDeliveryAt()
         if (next !== null && (alarm === null || next < alarm)) await this.ctx.storage.setAlarm(next)
+      }
+    }
+    return receipt
+  }
+
+  // Dynamic group allowlist lookup for the LINE provider.
+  lineGroupDynamic(groupId: string): boolean | undefined {
+    return this.queue.lineGroupDynamic(groupId)
+  }
+
+  // Owner-only LINE commands, answered through the free Reply API and
+  // never forwarded to Muse. Runs at most once per webhook event.
+  private async handleLineCommand(
+    event: HookEvent,
+    lineEvent: {
+      source?: { type?: string; userId?: string; groupId?: string }
+      message?: { type?: string; text?: string }
+    },
+  ) {
+    const receipt = { id: crypto.randomUUID(), state: 'sent', duplicate: false } as const
+    if (!this.queue.claimLineCommand(event.key)) return receipt
+    const text = (lineEvent.message?.text ?? '').trim()
+    const [command, ...args] = text.split(/\s+/)
+    const inGroup = lineEvent.source?.type === 'group' && !!lineEvent.source.groupId
+    const scope = inGroup ? `group:${lineEvent.source!.groupId}` : 'user'
+    let reply: string
+    let quickReplies: string[] | undefined
+    if (command === '/help') {
+      reply = [
+        'LINEコマンド一覧',
+        '/help … この一覧',
+        '/allow-group … このグループからの転送を許可（グループ内で実行）',
+        '/disallow-group … このグループからの転送を停止（グループ内で実行）',
+        '/chat … 送信先サイドチャット一覧',
+        '/chat <番号/名前> … 送信先を切替',
+        '/chat add <名前> <URL> … サイドチャットを登録して切替',
+        '/chat reset … 送信先を既定に戻す',
+      ].join('\n')
+    } else if (command === '/allow-group' || command === '/disallow-group') {
+      if (!inGroup) {
+        reply = 'このコマンドは対象のグループの中で実行してください。'
+      } else {
+        const allowed = command === '/allow-group'
+        this.queue.setLineGroupDynamic(lineEvent.source!.groupId!, allowed)
+        reply = allowed
+          ? 'このグループからの転送を許可しました。許可リストの送信者の投稿に反応します。'
+          : 'このグループからの転送を停止しました。'
+      }
+    } else if (command === '/chat' && args.length === 0) {
+      const { active, chats } = this.queue.listSideChats()
+      const route = this.queue.lineChatRoute(scope)
+      const current = route ?? active
+      reply = [
+        `送信先サイドチャット（現在: ${current ?? '未登録'}）`,
+        ...chats.map(
+          (chat, index) => `${index + 1}. ${chat.name}${chat.name === current ? ' ← 現在' : ''}`,
+        ),
+        '/chat <番号/名前> で切替、/chat reset で既定に戻ります。',
+      ].join('\n')
+      quickReplies = chats.slice(0, 13).map((chat) => `/chat ${chat.name}`)
+    } else if (command === '/chat' && args[0] === 'reset') {
+      this.queue.setLineChatRoute(scope, null)
+      reply = '送信先を既定のサイドチャットに戻しました。'
+    } else if (command === '/chat' && args[0] === 'add' && args.length >= 3) {
+      const name = args[1]
+      const sessionId = args[2].match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0]
+      if (!sessionId) {
+        reply = 'URLからサイドチャットIDを読み取れませんでした。'
+      } else {
+        const registered = await this.registerSideChat(name, sessionId.toLowerCase())
+        if ('error' in registered) {
+          reply = `登録できませんでした: ${registered.error}`
+        } else {
+          this.queue.setLineChatRoute(scope, name)
+          reply = `サイドチャット「${name}」を登録し、送信先を切り替えました。`
+        }
+      }
+    } else if (command === '/chat' && args.length >= 1) {
+      const { chats } = this.queue.listSideChats()
+      const wanted = args.join(' ')
+      const byNumber = /^\d+$/.test(wanted) ? chats[Number(wanted) - 1] : undefined
+      const chat = byNumber ?? chats.find((candidate) => candidate.name === wanted)
+      if (!chat) {
+        reply = `「${wanted}」というサイドチャットは登録されていません。/chat で一覧を確認してください。`
+      } else {
+        this.queue.setLineChatRoute(scope, chat.name)
+        reply = `送信先を「${chat.name}」に切り替えました。`
+      }
+    } else {
+      reply = '使い方: /help、/allow-group、/disallow-group、/chat'
+    }
+    const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
+    if (token && event.lineReplyToken) {
+      try {
+        await fetch('https://api.line.me/v2/bot/message/reply', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            replyToken: event.lineReplyToken,
+            messages: textMessages(reply, quickReplies),
+          }),
+          signal: AbortSignal.timeout(5000),
+        })
+      } catch {
+        // Command replies are best-effort and never consume push quota.
       }
     }
     return receipt
@@ -575,38 +719,105 @@ export class Inbox extends DurableObject<MuseBindings> {
       JSON.stringify(notification)
     let outcome: Outcome = 'unknown'
     try {
-      outcome = await sendSideChat(vm, device.nodeId, sessionId, message)
+      const image = event.source === 'line' ? queue.lineImage(event.id) : undefined
+      outcome = await sendSideChat(
+        vm,
+        device.nodeId,
+        sessionId,
+        message,
+        image ? [image] : [],
+      )
+      if (image && outcome === 'sent') queue.deleteLineImage(event.id)
     } finally {
       queue.finish(event.id, attempt, outcome)
     }
   }
 
-  async replyToLine(id: string, text: string) {
-    const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
-    if (!token) return { state: 'unconfigured' } as const
-    const requestId = id.toLowerCase()
-    // LINE quotas run on Japan time; the 180 cap stays under the free-plan 200.
+  // LINE quotas run on Japan time; the 180 cap stays under the free-plan 200.
+  private lineMonth(): string {
     const parts = new Intl.DateTimeFormat('en-US', {
       timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit',
     }).formatToParts(new Date())
-    const month = `${parts.find((part) => part.type === 'year')!.value}-${parts.find((part) => part.type === 'month')!.value}`
-    const claim = this.queue.claimLineReply(requestId, month, linePushMonthlyLimit)
+    return `${parts.find((part) => part.type === 'year')!.value}-${parts.find((part) => part.type === 'month')!.value}`
+  }
+
+  private async linePost(
+    token: string,
+    path: 'reply' | 'push',
+    body: Record<string, unknown>,
+    retryKey?: string,
+  ): Promise<Response> {
+    return fetch(`https://api.line.me/v2/bot/message/${path}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        ...(retryKey ? { 'X-Line-Retry-Key': retryKey } : {}),
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    })
+  }
+
+  async replyToLine(id: string, text: string, quickReplies?: string[]) {
+    const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
+    if (!token) return { state: 'unconfigured' } as const
+    const requestId = id.toLowerCase()
+    const month = this.lineMonth()
+    const composed = composeLineMessages(text, quickReplies)
+    // The free Reply API token is single-use and lives about a minute;
+    // inside 50 seconds we try it first and fall back to Push on a definite
+    // rejection. Eligibility is decided from the stored receipt time.
+    const peek = this.queue.lineRequest(requestId)
+    const replyEligible =
+      !!peek?.replyToken && Date.now() - peek.receivedAt <= 50_000 &&
+      peek.state !== 'replied' && peek.state !== 'sending'
+    const claim = this.queue.claimLineReply(
+      requestId, month, linePushMonthlyLimit, composed.bubbles, replyEligible,
+    )
     if (claim.state !== 'claimed') return claim
     const startedAt = Date.now()
+    if (replyEligible && claim.request.replyToken) {
+      let response: Response | undefined
+      try {
+        response = await this.linePost(token, 'reply', {
+          replyToken: claim.request.replyToken,
+          messages: withDeliveryTag(composed.messages, '[Reply]'),
+        })
+      } catch {
+        // Unknown outcome: the reply may have landed. Do not fall back to
+        // Push (double-send risk); a retry will take the Push path.
+        this.queue.failLineReply(requestId, 'reply_network_error')
+        return { state: 'send_failed', outcome: 'reply_network_error' } as const
+      }
+      if (response.ok) {
+        const latencyMs = Date.now() - startedAt
+        const monthCount = this.queue.completeLineReply(requestId, month, latencyMs, 0)
+        return { state: 'replied', id: requestId, latencyMs, monthCount, via: 'reply' } as const
+      }
+      // Definite rejection (expired/used token): fall through to Push,
+      // re-checking the cap first.
+      const count = this.queue.linePushCount(month)
+      if (count + composed.bubbles > linePushMonthlyLimit) {
+        this.queue.failLineReply(requestId, 'limit_reached')
+        return { state: 'limit_reached', month, count } as const
+      }
+    }
+    const countBefore = this.queue.linePushCount(month)
     let response: Response
     try {
-      response = await fetch('https://api.line.me/v2/bot/message/push', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          'X-Line-Retry-Key': requestId,
-        },
-        body: JSON.stringify({
+      response = await this.linePost(
+        token,
+        'push',
+        {
           to: claim.request.userId,
-          messages: [{ type: 'text', text }],
-        }),
-      })
+          messages: withDeliveryTag(
+            composed.messages,
+            `[Push ${countBefore + composed.bubbles}/${linePushMonthlyLimit}]`,
+          ),
+        },
+        requestId,
+      )
     } catch {
       this.queue.failLineReply(requestId, 'network_error')
       return { state: 'send_failed', outcome: 'network_error' } as const
@@ -617,16 +828,47 @@ export class Inbox extends DurableObject<MuseBindings> {
       this.queue.failLineReply(requestId, outcome)
       return { state: 'send_failed', outcome } as const
     }
-    const monthCount = this.queue.completeLineReply(requestId, month, latencyMs)
-    return { state: 'replied', id: requestId, latencyMs, monthCount } as const
+    const monthCount = this.queue.completeLineReply(requestId, month, latencyMs, composed.bubbles)
+    return { state: 'replied', id: requestId, latencyMs, monthCount, via: 'push' } as const
   }
 
-  async sendLineMessage(sendId: string, destination: 'group' | 'user', text: string) {
+  async sendLineMessage(
+    sendId: string,
+    destination: 'group' | 'user',
+    text: string,
+    quickReplies?: string[],
+  ) {
+    return this.sendLineProactive(sendId, destination, composeLineMessages(text, quickReplies).messages)
+  }
+
+  async sendLineCards(
+    sendId: string,
+    destination: 'group' | 'user',
+    cards: LineCard[],
+    quickReplies?: string[],
+  ) {
+    return this.sendLineProactive(sendId, destination, cardMessages(cards, quickReplies))
+  }
+
+  async sendLineLocation(
+    sendId: string,
+    destination: 'group' | 'user',
+    location: LineLocation,
+    quickReplies?: string[],
+  ) {
+    return this.sendLineProactive(sendId, destination, locationMessages(location, quickReplies))
+  }
+
+  // Shared proactive-send discipline: per-destination toggle fail-closed,
+  // destination resolved only from the allowlists, idempotency by send ID,
+  // and the shared 180/month push cap charged per bubble.
+  private async sendLineProactive(
+    sendId: string,
+    destination: 'group' | 'user',
+    messages: LineMessage[],
+  ) {
     const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
     if (!token) return { state: 'unconfigured' } as const
-    // Proactive sends are opt-in per destination and fail closed: the toggle
-    // secret must be exactly '1', and the destination ID comes only from the
-    // configured allowlists, never from the caller.
     const toggle =
       destination === 'group' ? this.env.LINE_PROACTIVE_GROUP : this.env.LINE_PROACTIVE_USER
     if (toggle !== '1') return { state: 'disabled' } as const
@@ -638,27 +880,18 @@ export class Inbox extends DurableObject<MuseBindings> {
       .filter(Boolean)[0]
     if (!to) return { state: 'no_destination' } as const
     const id = sendId.toLowerCase()
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit',
-    }).formatToParts(new Date())
-    const month = `${parts.find((part) => part.type === 'year')!.value}-${parts.find((part) => part.type === 'month')!.value}`
-    const claim = this.queue.claimLineSend(id, to, month, linePushMonthlyLimit)
+    const month = this.lineMonth()
+    const claim = this.queue.claimLineSend(id, to, month, linePushMonthlyLimit, messages.length)
     if (claim.state !== 'claimed') return claim
     const startedAt = Date.now()
     let response: Response
     try {
-      response = await fetch('https://api.line.me/v2/bot/message/push', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          'X-Line-Retry-Key': id,
-        },
-        body: JSON.stringify({
-          to: claim.destination,
-          messages: [{ type: 'text', text }],
-        }),
-      })
+      response = await this.linePost(
+        token,
+        'push',
+        { to: claim.destination, messages },
+        id,
+      )
     } catch {
       this.queue.failLineReply(id, 'network_error')
       return { state: 'send_failed', outcome: 'network_error' } as const
@@ -669,7 +902,7 @@ export class Inbox extends DurableObject<MuseBindings> {
       this.queue.failLineReply(id, outcome)
       return { state: 'send_failed', outcome } as const
     }
-    const monthCount = this.queue.completeLineReply(id, month, latencyMs)
+    const monthCount = this.queue.completeLineReply(id, month, latencyMs, messages.length)
     return { state: 'sent', id, latencyMs, monthCount } as const
   }
 

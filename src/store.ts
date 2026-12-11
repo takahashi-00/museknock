@@ -6,6 +6,15 @@ export type HookEvent = Omit<Delivery, 'id'> & {
   parentId?: string
   messageId?: string
   coalesceKey?: string
+  // Registered side chat name to deliver to instead of the active one
+  // (LINE /chat routing); unknown names fall back to the active chat.
+  sideChatName?: string
+  // LINE reply token for the free Reply API. Kept out of the notification
+  // text; stored only on the line_requests record.
+  lineReplyToken?: string
+  // Image fetched from LINE (1:1 only), stored beside the queued event and
+  // attached to the Muse turn at delivery time.
+  lineImage?: { mimeType: string; filename: string; dataBase64: string }
 }
 type State = 'queued' | 'sending' | 'sent' | 'unknown' | 'suppressed' | 'expired'
 type Receipt =
@@ -28,6 +37,9 @@ export type LineRequest = {
   repliedAt: number | null
   latencyMs: number | null
   outcome: string | null
+  replyToken: string | null
+  sourceType: string | null
+  senderId: string | null
 }
 export type LineReplyClaim =
   | { state: 'claimed'; request: LineRequest }
@@ -171,7 +183,36 @@ export class DeliveryQueue {
         month TEXT NOT NULL PRIMARY KEY,
         count INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS line_images (
+        id TEXT NOT NULL PRIMARY KEY,
+        mimeType TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        dataBase64 TEXT NOT NULL,
+        createdAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS line_dynamic_groups (
+        groupId TEXT NOT NULL PRIMARY KEY,
+        allowed INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS line_chat_routes (
+        scope TEXT NOT NULL PRIMARY KEY,
+        chatName TEXT NOT NULL,
+        updatedAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS line_commands (
+        key TEXT NOT NULL PRIMARY KEY,
+        createdAt INTEGER NOT NULL
+      );
     `)
+    // Columns added after the first deployment; ignore "already exists".
+    for (const column of ['replyToken TEXT', 'sourceType TEXT', 'senderId TEXT']) {
+      try {
+        this.sql.exec(`ALTER TABLE line_requests ADD COLUMN ${column}`)
+      } catch {
+        // Column already present.
+      }
+    }
   }
 
   getActiveSideChat(): SideChatTarget | undefined {
@@ -263,7 +304,9 @@ export class DeliveryQueue {
         if (grouped) return { ...grouped, duplicate: true }
       }
 
-      const target = this.getActiveSideChat()
+      const target =
+        (event.sideChatName ? this.getSideChat(event.sideChatName) : undefined) ??
+        this.getActiveSideChat()
       if (!target) return { noDestination: true }
 
       const { count } = this.sql
@@ -474,11 +517,27 @@ export class DeliveryQueue {
     return reason ? { ...status, reason } : status
   }
 
-  recordLineRequest(id: string, userId: string, receivedAt: number) {
+  recordLineRequest(
+    id: string,
+    userId: string,
+    receivedAt: number,
+    replyToken?: string,
+    sourceType?: string,
+    senderId?: string,
+  ) {
     this.sql.exec(
-      'INSERT OR IGNORE INTO line_requests (id, userId, receivedAt) VALUES (?, ?, ?)',
-      id, userId, receivedAt,
+      'INSERT OR IGNORE INTO line_requests (id, userId, receivedAt, replyToken, sourceType, senderId) VALUES (?, ?, ?, ?, ?, ?)',
+      id, userId, receivedAt, replyToken ?? null, sourceType ?? null, senderId ?? null,
     )
+  }
+
+  lineRequest(id: string): LineRequest | undefined {
+    return this.sql
+      .exec<LineRequest>(
+        'SELECT id, userId, receivedAt, state, repliedAt, latencyMs, outcome, replyToken, sourceType, senderId FROM line_requests WHERE id = ?',
+        id,
+      )
+      .toArray()[0]
   }
 
   linePushCount(month: string): number {
@@ -488,11 +547,20 @@ export class DeliveryQueue {
     return row?.count ?? 0
   }
 
-  claimLineReply(id: string, month: string, limit: number): LineReplyClaim {
+  // Claim a reply. When replyEligible is true the free Reply API will be
+  // tried first, so the push cap is not checked here; the caller re-checks
+  // the cap before falling back to Push. Push quota is charged per bubble.
+  claimLineReply(
+    id: string,
+    month: string,
+    limit: number,
+    bubbles: number,
+    replyEligible: boolean,
+  ): LineReplyClaim {
     return this.storage.transactionSync(() => {
       const row = this.sql
         .exec<LineRequest>(
-          'SELECT id, userId, receivedAt, state, repliedAt, latencyMs, outcome FROM line_requests WHERE id = ?',
+          'SELECT id, userId, receivedAt, state, repliedAt, latencyMs, outcome, replyToken, sourceType, senderId FROM line_requests WHERE id = ?',
           id,
         )
         .toArray()[0]
@@ -500,7 +568,9 @@ export class DeliveryQueue {
       if (row.state === 'replied') return { state: 'already_replied' } as const
       if (row.state === 'sending') return { state: 'in_progress' } as const
       const count = this.linePushCount(month)
-      if (count >= limit) return { state: 'limit_reached', month, count } as const
+      if (!replyEligible && count + bubbles > limit) {
+        return { state: 'limit_reached', month, count } as const
+      }
       this.sql.exec("UPDATE line_requests SET state = 'sending' WHERE id = ?", id)
       return { state: 'claimed', request: { ...row, state: 'sending' } } as const
     })
@@ -509,19 +579,25 @@ export class DeliveryQueue {
   // Proactive sends share the line_requests table and the monthly push
   // counter with replies; the send ID is the caller's idempotency key and a
   // failed send may be retried under the same ID.
-  claimLineSend(id: string, destination: string, month: string, limit: number): LineSendClaim {
+  claimLineSend(
+    id: string,
+    destination: string,
+    month: string,
+    limit: number,
+    bubbles: number,
+  ): LineSendClaim {
     return this.storage.transactionSync(() => {
       const existing = this.sql
         .exec<LineRequest>(
-          'SELECT id, userId, receivedAt, state, repliedAt, latencyMs, outcome FROM line_requests WHERE id = ?',
+          'SELECT id, userId, receivedAt, state, repliedAt, latencyMs, outcome, replyToken, sourceType, senderId FROM line_requests WHERE id = ?',
           id,
         )
         .toArray()[0]
+      const count = this.linePushCount(month)
       if (existing) {
         if (existing.state === 'replied') return { state: 'already_sent' } as const
         if (existing.state === 'sending') return { state: 'in_progress' } as const
-        const retryCount = this.linePushCount(month)
-        if (retryCount >= limit) return { state: 'limit_reached', month, count: retryCount } as const
+        if (count + bubbles > limit) return { state: 'limit_reached', month, count } as const
         this.sql.exec(
           "UPDATE line_requests SET state = 'sending', userId = ? WHERE id = ?",
           destination,
@@ -529,8 +605,7 @@ export class DeliveryQueue {
         )
         return { state: 'claimed', destination } as const
       }
-      const count = this.linePushCount(month)
-      if (count >= limit) return { state: 'limit_reached', month, count } as const
+      if (count + bubbles > limit) return { state: 'limit_reached', month, count } as const
       this.sql.exec(
         "INSERT INTO line_requests (id, userId, receivedAt, state) VALUES (?, ?, ?, 'sending')",
         id,
@@ -541,16 +616,20 @@ export class DeliveryQueue {
     })
   }
 
-  completeLineReply(id: string, month: string, latencyMs: number): number {
+  // pushBubbles is 0 for a free Reply API send; the monthly counter only
+  // ever counts Push API bubbles.
+  completeLineReply(id: string, month: string, latencyMs: number, pushBubbles: number): number {
     return this.storage.transactionSync(() => {
       this.sql.exec(
         "UPDATE line_requests SET state = 'replied', repliedAt = ?, latencyMs = ?, outcome = 'sent' WHERE id = ? AND state = 'sending'",
         Date.now(), latencyMs, id,
       )
-      this.sql.exec(
-        'INSERT INTO line_push_months (month, count) VALUES (?, 1) ON CONFLICT(month) DO UPDATE SET count = count + 1',
-        month,
-      )
+      if (pushBubbles > 0) {
+        this.sql.exec(
+          'INSERT INTO line_push_months (month, count) VALUES (?, ?) ON CONFLICT(month) DO UPDATE SET count = count + ?',
+          month, pushBubbles, pushBubbles,
+        )
+      }
       return this.linePushCount(month)
     })
   }
@@ -560,6 +639,82 @@ export class DeliveryQueue {
       "UPDATE line_requests SET state = 'failed', outcome = ? WHERE id = ? AND state = 'sending'",
       outcome, id,
     )
+  }
+
+  // Dynamic group allowlist managed by the owner's /allow-group and
+  // /disallow-group LINE commands. A stored row decides; groups without a
+  // row fall back to the LINE_ALLOWED_GROUP_IDS environment list.
+  lineGroupDynamic(groupId: string): boolean | undefined {
+    const row = this.sql
+      .exec<{ allowed: number }>(
+        'SELECT allowed FROM line_dynamic_groups WHERE groupId = ?',
+        groupId,
+      )
+      .toArray()[0]
+    return row ? row.allowed === 1 : undefined
+  }
+
+  setLineGroupDynamic(groupId: string, allowed: boolean) {
+    this.sql.exec(
+      'INSERT INTO line_dynamic_groups (groupId, allowed, updatedAt) VALUES (?, ?, ?) ON CONFLICT(groupId) DO UPDATE SET allowed = excluded.allowed, updatedAt = excluded.updatedAt',
+      groupId, allowed ? 1 : 0, Date.now(),
+    )
+  }
+
+  // Per-scope side chat routing set by the owner's /chat LINE command.
+  // Scope is 'user' for the 1:1 talk or 'group:<groupId>' for a group.
+  lineChatRoute(scope: string): string | undefined {
+    const row = this.sql
+      .exec<{ chatName: string }>('SELECT chatName FROM line_chat_routes WHERE scope = ?', scope)
+      .toArray()[0]
+    return row?.chatName
+  }
+
+  setLineChatRoute(scope: string, chatName: string | null) {
+    if (chatName === null) {
+      this.sql.exec('DELETE FROM line_chat_routes WHERE scope = ?', scope)
+      return
+    }
+    this.sql.exec(
+      'INSERT INTO line_chat_routes (scope, chatName, updatedAt) VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET chatName = excluded.chatName, updatedAt = excluded.updatedAt',
+      scope, chatName, Date.now(),
+    )
+  }
+
+  // Returns false when this webhook event was already handled as a command
+  // (LINE redelivery), so commands run at most once.
+  claimLineCommand(key: string): boolean {
+    return this.storage.transactionSync(() => {
+      const existing = this.sql
+        .exec<{ key: string }>('SELECT key FROM line_commands WHERE key = ?', key)
+        .toArray()[0]
+      if (existing) return false
+      this.sql.exec('INSERT INTO line_commands (key, createdAt) VALUES (?, ?)', key, Date.now())
+      return true
+    })
+  }
+
+  storeLineImage(
+    id: string,
+    image: { mimeType: string; filename: string; dataBase64: string },
+  ) {
+    this.sql.exec(
+      'INSERT OR IGNORE INTO line_images (id, mimeType, filename, dataBase64, createdAt) VALUES (?, ?, ?, ?, ?)',
+      id, image.mimeType, image.filename, image.dataBase64, Date.now(),
+    )
+  }
+
+  lineImage(id: string): { mimeType: string; filename: string; dataBase64: string } | undefined {
+    return this.sql
+      .exec<{ mimeType: string; filename: string; dataBase64: string }>(
+        'SELECT mimeType, filename, dataBase64 FROM line_images WHERE id = ?',
+        id,
+      )
+      .toArray()[0]
+  }
+
+  deleteLineImage(id: string) {
+    this.sql.exec('DELETE FROM line_images WHERE id = ?', id)
   }
 
   breakerStatus(): BreakerStatus {
@@ -642,6 +797,8 @@ export class DeliveryQueue {
       "DELETE FROM line_requests WHERE receivedAt <= ? AND state != 'sending'",
       now - historyLifetime,
     )
+    this.sql.exec('DELETE FROM line_images WHERE createdAt <= ?', now - historyLifetime)
+    this.sql.exec('DELETE FROM line_commands WHERE createdAt <= ?', now - historyLifetime)
     this.sql.exec(
       "DELETE FROM events WHERE createdAt <= ? AND state NOT IN ('queued', 'sending') AND createdAt + heldMs <= ?",
       now - historyLifetime,

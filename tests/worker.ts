@@ -27,10 +27,19 @@ export async function startWorker(
               return new Response(null, { status: 204 })
             }
             if (new URL(request.url).pathname === '/alarm') return Response.json(await this.ctx.storage.getAlarm())
-            if (request.method === 'GET') {
-              return Response.json(this.ctx.storage.sql.exec('SELECT key, type, state, text FROM events ORDER BY rowid').toArray())
+            if (new URL(request.url).pathname === '/line-images') {
+              return Response.json(this.ctx.storage.sql.exec('SELECT id, mimeType, filename, length(dataBase64) AS bytes FROM line_images ORDER BY rowid').toArray())
             }
-            this.queue.registerSideChat('Notifications', 'same-chat', await request.text())
+            if (request.method === 'GET') {
+              return Response.json(this.ctx.storage.sql.exec('SELECT id, key, type, state, text, sessionId FROM events ORDER BY rowid').toArray())
+            }
+            const body = await request.text()
+            if (body.startsWith('{')) {
+              const chat = JSON.parse(body)
+              this.queue.registerSideChat(chat.name, chat.sessionId, chat.vmId)
+            } else {
+              this.queue.registerSideChat('Notifications', 'same-chat', body)
+            }
             return new Response(null, { status: 204 })
           }
         }
@@ -77,7 +86,12 @@ export async function startWorker(
       async storedEvents() {
         const result = await stub.fetch('http://fixture.test')
         if (!result.ok) throw new Error(await result.text())
-        return await result.json() as { key: string; type: string; state: string; text: string }[]
+        return await result.json() as { id: string; key: string; type: string; state: string; text: string; sessionId: string }[]
+      },
+      async storedLineImages() {
+        const result = await stub.fetch('http://fixture.test/line-images')
+        if (!result.ok) throw new Error(await result.text())
+        return await result.json() as { id: string; mimeType: string; filename: string; bytes: number }[]
       },
       async failCredentialWrites(count: number) {
         const result = await stub.fetch('http://fixture.test/fail-credential-writes', { method: 'POST', body: String(count) })
@@ -89,6 +103,13 @@ export async function startWorker(
       },
       async setFixtureChat(vmId: string) {
         const result = await stub.fetch('http://fixture.test', { method: 'POST', body: vmId })
+        if (!result.ok) throw new Error(await result.text())
+      },
+      async addFixtureChat(name: string, sessionId: string, vmId = 'local-vm') {
+        const result = await stub.fetch('http://fixture.test', {
+          method: 'POST',
+          body: JSON.stringify({ name, sessionId, vmId }),
+        })
         if (!result.ok) throw new Error(await result.text())
       },
     }

@@ -21,7 +21,22 @@ type DeliveryControls = Pick<
   | 'sendTestNotification'
   | 'replyToLine'
   | 'sendLineMessage'
+  | 'sendLineCards'
+  | 'sendLineLocation'
 >
+
+const quickRepliesSchema = z
+  .array(z.string().min(1).max(300))
+  .max(13)
+  .optional()
+  .describe('Optional quick-reply button labels (max 13). Tapping one sends the label as a message.')
+
+const lineSendAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: true,
+}
 
 const readOnly = { readOnlyHint: true, openWorldHint: false }
 const changeRule = { readOnlyHint: false, idempotentHint: true, openWorldHint: false }
@@ -224,50 +239,119 @@ export async function handleMcp(
       },
     )
 
+    const lineSendOutcome = (
+      outcome: Awaited<ReturnType<DeliveryControls['sendLineMessage']>>,
+    ): CallToolResult => {
+      switch (outcome.state) {
+        case 'sent':
+          return result(outcome)
+        case 'already_sent':
+          return failure('This send ID was already delivered.')
+        case 'in_progress':
+          return failure('This message is already being sent. Retry shortly.')
+        case 'limit_reached':
+          return failure(`Monthly LINE push limit reached (${outcome.count} sent this month).`)
+        case 'unconfigured':
+          return failure('Set LINE_CHANNEL_ACCESS_TOKEN in the Worker secrets first.')
+        case 'disabled':
+          return failure('Proactive sends to this destination are disabled in the Worker secrets.')
+        case 'no_destination':
+          return failure('No destination is configured in the Worker allowlists for this send.')
+        case 'send_failed':
+          return failure(
+            `LINE did not accept the message (${outcome.outcome}). Retry with the same send ID.`,
+          )
+      }
+    }
+    const sendIdSchema = z
+      .uuid()
+      .describe('UUID for this message; reuse the same ID when retrying the same message.')
+    const destinationSchema = z
+      .enum(['group', 'user'])
+      .describe("'group' for the family group, 'user' for the owner 1:1.")
+    const proactiveNote =
+      'Each destination is enabled separately in the Worker secrets (LINE_PROACTIVE_GROUP / LINE_PROACTIVE_USER); a disabled destination refuses. The destination ID comes from the Worker allowlists, never from the caller. Sends share the 180/month LINE push cap with replies, charged per bubble. Generate a UUID sendId for each new message and reuse it when retrying that message.'
+
     server.registerTool(
       'send_line_message',
       {
         description:
-          'Send a proactive LINE message to a pre-configured destination: the allowlisted family group or the owner (1:1). Each destination is enabled separately in the Worker secrets (LINE_PROACTIVE_GROUP / LINE_PROACTIVE_USER); a disabled destination refuses. The destination ID comes from the Worker allowlists, never from the caller. Sends share the 180/month LINE push cap with replies. Generate a UUID sendId for each new message and reuse it when retrying that message.',
+          'Send a proactive LINE text message to a pre-configured destination: the allowlisted family group or the owner (1:1). Long text is split into up to 5 bubbles. A ```line-ui JSON block in the text renders as cards, a location, or quick replies. ' +
+          proactiveNote,
         inputSchema: {
-          sendId: z
-            .uuid()
-            .describe('UUID for this message; reuse the same ID when retrying the same message.'),
-          destination: z
-            .enum(['group', 'user'])
-            .describe("'group' for the family group, 'user' for the owner 1:1."),
-          text: z.string().min(1).max(5000).describe('Message text to send.'),
+          sendId: sendIdSchema,
+          destination: destinationSchema,
+          text: z.string().min(1).max(24500).describe('Message text to send.'),
+          quickReplies: quickRepliesSchema,
         },
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: true,
-          openWorldHint: true,
-        },
+        annotations: lineSendAnnotations,
       },
-      async ({ sendId, destination, text }) => {
-        const outcome = await inbox.sendLineMessage(sendId, destination, text)
-        switch (outcome.state) {
-          case 'sent':
-            return result(outcome)
-          case 'already_sent':
-            return failure('This send ID was already delivered.')
-          case 'in_progress':
-            return failure('This message is already being sent. Retry shortly.')
-          case 'limit_reached':
-            return failure(`Monthly LINE push limit reached (${outcome.count} sent this month).`)
-          case 'unconfigured':
-            return failure('Set LINE_CHANNEL_ACCESS_TOKEN in the Worker secrets first.')
-          case 'disabled':
-            return failure('Proactive sends to this destination are disabled in the Worker secrets.')
-          case 'no_destination':
-            return failure('No destination is configured in the Worker allowlists for this send.')
-          case 'send_failed':
-            return failure(
-              `LINE did not accept the message (${outcome.outcome}). Retry with the same send ID.`,
+      async ({ sendId, destination, text, quickReplies }) =>
+        lineSendOutcome(await inbox.sendLineMessage(sendId, destination, text, quickReplies)),
+    )
+
+    server.registerTool(
+      'send_line_cards',
+      {
+        description:
+          'Send proactive LINE Flex Message cards (carousel when more than one) to a pre-configured destination: the allowlisted family group or the owner (1:1). Each card has a title, optional text lines, an optional https image, and up to 4 buttons (message buttons send their text back as a user message; url buttons open an https link). ' +
+          proactiveNote,
+        inputSchema: {
+          sendId: sendIdSchema,
+          destination: destinationSchema,
+          cards: z
+            .array(
+              z.object({
+                title: z.string().min(1).max(200),
+                text: z.string().max(1000).optional(),
+                imageUrl: z.string().url().startsWith('https://').optional(),
+                buttons: z
+                  .array(
+                    z.object({
+                      label: z.string().min(1).max(40),
+                      text: z.string().max(300).optional()
+                        .describe('Text sent as a user message when tapped. Defaults to the label.'),
+                      url: z.string().url().startsWith('https://').optional()
+                        .describe('https link opened when tapped; takes precedence over text.'),
+                    }),
+                  )
+                  .max(4)
+                  .optional(),
+              }),
             )
-        }
+            .min(1)
+            .max(12),
+          quickReplies: quickRepliesSchema,
+        },
+        annotations: lineSendAnnotations,
       },
+      async ({ sendId, destination, cards, quickReplies }) =>
+        lineSendOutcome(await inbox.sendLineCards(sendId, destination, cards, quickReplies)),
+    )
+
+    server.registerTool(
+      'send_line_location',
+      {
+        description:
+          'Send a proactive LINE location card (map pin) to a pre-configured destination: the allowlisted family group or the owner (1:1). ' +
+          proactiveNote,
+        inputSchema: {
+          sendId: sendIdSchema,
+          destination: destinationSchema,
+          title: z.string().min(1).max(100),
+          address: z.string().min(1).max(100),
+          latitude: z.number().min(-90).max(90),
+          longitude: z.number().min(-180).max(180),
+          quickReplies: quickRepliesSchema,
+        },
+        annotations: lineSendAnnotations,
+      },
+      async ({ sendId, destination, title, address, latitude, longitude, quickReplies }) =>
+        lineSendOutcome(
+          await inbox.sendLineLocation(
+            sendId, destination, { title, address, latitude, longitude }, quickReplies,
+          ),
+        ),
     )
 
   }
@@ -277,14 +361,15 @@ export async function handleMcp(
       'reply_to_line',
       {
         description:
-          'Reply once to a LINE user whose message arrived through this Worker. Pass the delivery ID from the LINE notification and the reply text; the Worker resolves the destination from that delivery. A delivery can be answered only once, and sends stop at 180 LINE push messages per month.',
+          'Reply once to a LINE user whose message arrived through this Worker. Pass the delivery ID from the LINE notification and the reply text; the Worker resolves the destination from that delivery. A delivery can be answered only once. Replies within about 50 seconds use the free Reply API; later replies use Push and count toward the 180/month cap (per bubble). Long text is split into up to 5 bubbles. The text may contain one ```line-ui JSON block rendered as rich UI: {"type":"cards","cards":[{"title":"...","text":"...","imageUrl":"https://...","buttons":[{"label":"...","text":"..."}]}]}, {"type":"location","title":"...","address":"...","latitude":35.0,"longitude":139.0}, or {"type":"quickReplies","items":["はい","いいえ"]}; cards/location blocks may also carry "quickReplies":[...].',
         inputSchema: {
           id: z.uuid().describe('Delivery ID of the LINE notification being answered.'),
           text: z
             .string()
             .min(1)
-            .max(5000)
+            .max(24500)
             .describe('Reply text to send to the LINE user.'),
+          quickReplies: quickRepliesSchema,
         },
         annotations: {
           readOnlyHint: false,
@@ -293,8 +378,8 @@ export async function handleMcp(
           openWorldHint: true,
         },
       },
-      async ({ id, text }) => {
-        const outcome = await inbox.replyToLine(id, text)
+      async ({ id, text, quickReplies }) => {
+        const outcome = await inbox.replyToLine(id, text, quickReplies)
         switch (outcome.state) {
           case 'replied':
             return result(outcome)
@@ -319,7 +404,8 @@ export async function handleMcp(
 
   const transport = new WebStandardStreamableHTTPServerTransport({
     enableJsonResponse: true,
-    maxRequestBodySize: 32 * 1024,
+    // Long LINE replies (24500 chars, mostly multibyte) need the headroom.
+    maxRequestBodySize: 160 * 1024,
   })
   await server.connect(transport)
   try {
