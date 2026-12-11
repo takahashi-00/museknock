@@ -4,7 +4,7 @@
   "keep_vars": true,
   "main": "src/index.ts",
   "compatibility_date": "2026-11-19",
-  "triggers": { "crons": ["*/5 * * * *"] },
+  "triggers": { "crons": ["*/5 * * * *", "30 22 * * *"] },
   "durable_objects": {
     "bindings": [{ "name": "INBOX", "class_name": "Inbox" }]
   },

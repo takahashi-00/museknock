@@ -240,7 +240,12 @@ app.route('/mcp', mcp)
 
 export default {
   fetch: app.fetch,
-  async scheduled(_controller: ScheduledController, env: WorkerEnv['Bindings']) {
+  async scheduled(controller: ScheduledController, env: WorkerEnv['Bindings']) {
+    // 22:30 UTC = 7:30 JST: the family-group morning notice.
+    if (controller.cron === '30 22 * * *') {
+      await inbox(env).sendLineMorningNotice()
+      return
+    }
     // Waking the inbox also resumes a held backlog after a configuration-only deployment.
     await inbox(env).pollSources()
   },

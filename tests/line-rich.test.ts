@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto'
 import { test } from 'node:test'
 import { Response } from 'miniflare'
 import { cardMessages, composeLineMessages, splitLineText } from '../src/line-messages.ts'
+import { parseFamilyChatAdd } from '../src/line-family-chat.ts'
 import { connect } from './mcp-client.ts'
 import { startConfiguredWorker } from './worker.ts'
 
@@ -711,6 +712,198 @@ test('group speech in an allowed group auto-approves the sender', async (t) => {
     (pendingReply.body.messages as Record<string, unknown>[])[0].text as string,
     /1\. .*（友だち追加）/,
   )
+})
+
+test('family chat-add patterns match clearly and never swallow conversation', () => {
+  const now = new Date('2026-12-11T03:00:00Z') // 12:00 JST
+  assert.deepEqual(parseFamilyChatAdd('牛乳買って', now), { kind: 'shopping', items: ['牛乳'] })
+  assert.deepEqual(parseFamilyChatAdd('牛乳、卵とパン買ってきて', now), {
+    kind: 'shopping', items: ['牛乳', '卵', 'パン'],
+  })
+  assert.deepEqual(parseFamilyChatAdd('買い物リストに洗剤', now), {
+    kind: 'shopping', items: ['洗剤'],
+  })
+  assert.deepEqual(parseFamilyChatAdd('トイレットペーパー追加して', now), {
+    kind: 'shopping', items: ['トイレットペーパー'],
+  })
+  assert.deepEqual(parseFamilyChatAdd('メモ：鍵は玄関の鉢の下', now), {
+    kind: 'memo', text: '鍵は玄関の鉢の下',
+  })
+  assert.deepEqual(parseFamilyChatAdd('メモして 回覧板は隣へ', now), {
+    kind: 'memo', text: '回覧板は隣へ',
+  })
+  assert.deepEqual(parseFamilyChatAdd('予定：12/25 クリスマス', now), {
+    kind: 'event', date: '2026-12-25', title: 'クリスマス',
+  })
+  assert.deepEqual(parseFamilyChatAdd('予定：明日 病院', now), {
+    kind: 'event', date: '2026-12-12', title: '病院',
+  })
+  assert.deepEqual(parseFamilyChatAdd('予定：2027-01-01 初詣', now), {
+    kind: 'event', date: '2027-01-01', title: '初詣',
+  })
+  // Passed M/D rolls to next year; impossible dates do not match.
+  assert.deepEqual(parseFamilyChatAdd('予定：1/5 仕事始め', now), {
+    kind: 'event', date: '2027-01-05', title: '仕事始め',
+  })
+  assert.equal(parseFamilyChatAdd('予定：2/30 ない日', now), null)
+  // Conversation is not an add.
+  assert.equal(parseFamilyChatAdd('明日買い物行くから牛乳買っておいて', now), null)
+  assert.equal(parseFamilyChatAdd('牛乳買ってくれる？', now), null)
+  assert.equal(parseFamilyChatAdd('何か買って', now), null)
+  assert.equal(parseFamilyChatAdd('買い物リスト', now), null)
+  assert.equal(parseFamilyChatAdd('今日の予定を教えて', now), null)
+  assert.equal(parseFamilyChatAdd('こんにちは', now), null)
+})
+
+test('chat adds write to the family app and confirm by reply, unforwarded', async (t) => {
+  const calls: LineCall[] = []
+  const worker = await startConfiguredWorker(lineOutbound(calls), secrets)
+  t.after(() => worker.close())
+  const group = { type: 'group', groupId: 'G1', userId: 'U1' }
+  assert.equal((await postLine(worker.url, [textEvent('A1', '牛乳、卵買って', group)])).status, 200)
+  assert.equal((await postLine(worker.url, [textEvent('A2', 'メモ：鍵は玄関', group)])).status, 200)
+  assert.equal((await postLine(worker.url, [textEvent('A3', '予定：明日 病院', group)])).status, 200)
+  // Redelivery of the same event does not add twice.
+  assert.equal((await postLine(worker.url, [textEvent('A1', '牛乳、卵買って', group)])).status, 200)
+  assert.equal((await worker.storedEvents()).length, 0)
+  const replies = calls.filter((call) => call.url === '/v2/bot/message/reply')
+  assert.equal(replies.length, 3)
+  const texts = replies.map(
+    (call) => (call.body.messages as Record<string, unknown>[])[0].text as string,
+  )
+  assert.match(texts[0], /買い物リストに追加しました：牛乳、卵/)
+  assert.match(texts[1], /家族メモに投稿しました/)
+  assert.match(texts[2], /予定を登録しました：12\/\d+ 病院/)
+  // The list display shows the chat-added items with the sender name.
+  assert.equal((await postLine(worker.url, [textEvent('A4', '買い物リスト', group)])).status, 200)
+  const list = calls.filter((call) => call.url === '/v2/bot/message/reply').at(-1)!
+  const listText = (list.body.messages as Record<string, unknown>[])[0].text as string
+  assert.match(listText, /・牛乳（たろう）/)
+  assert.match(listText, /・卵（たろう）/)
+  // Ordinary conversation still forwards to Muse.
+  assert.equal(
+    (await postLine(worker.url, [textEvent('A5', '明日買い物行くから牛乳買っておいて', group)])).status,
+    200,
+  )
+  assert.equal((await worker.storedEvents()).length, 1)
+})
+
+test('family relay forwards the next 1:1 message to the group', async (t) => {
+  const calls: LineCall[] = []
+  const worker = await startConfiguredWorker(lineOutbound(calls), {
+    ...secrets, LINE_PROACTIVE_GROUP: '1',
+  })
+  t.after(() => worker.close())
+  assert.equal((await postLine(worker.url, [textEvent('R1', '家族へ連絡したい')])).status, 200)
+  const prompt = calls.find((call) => call.url === '/v2/bot/message/reply')!
+  const promptMessage = (prompt.body.messages as Record<string, unknown>[])[0]
+  assert.match(promptMessage.text as string, /伝える内容を送ってね/)
+  assert.ok(promptMessage.quickReply)
+  // Even an add-pattern message relays verbatim while pending.
+  assert.equal((await postLine(worker.url, [textEvent('R2', '牛乳買って')])).status, 200)
+  const push = calls.find((call) => call.url === '/v2/bot/message/push')!
+  assert.equal(push.body.to, 'G1')
+  assert.match(
+    (push.body.messages as Record<string, unknown>[])[0].text as string,
+    /【伝言】.+さんから\n牛乳買って/,
+  )
+  assert.equal((await worker.storedEvents()).length, 0)
+  const confirm = calls.filter((call) => call.url === '/v2/bot/message/reply').at(-1)!
+  assert.match(
+    (confirm.body.messages as Record<string, unknown>[])[0].text as string,
+    /家族グループに伝えました/,
+  )
+  // Back to normal afterwards; cancel also works.
+  assert.equal((await postLine(worker.url, [textEvent('R3', '家族へ連絡したい')])).status, 200)
+  assert.equal((await postLine(worker.url, [textEvent('R4', 'やめる')])).status, 200)
+  assert.equal(calls.filter((call) => call.url === '/v2/bot/message/push').length, 1)
+  assert.equal((await postLine(worker.url, [textEvent('R5', 'こんにちは')])).status, 200)
+  assert.equal((await worker.storedEvents()).length, 1)
+})
+
+test('family relay reports when group sending is off', async (t) => {
+  const calls: LineCall[] = []
+  const worker = await startConfiguredWorker(lineOutbound(calls), secrets)
+  t.after(() => worker.close())
+  assert.equal((await postLine(worker.url, [textEvent('R6', '家族へ連絡したい')])).status, 200)
+  assert.equal((await postLine(worker.url, [textEvent('R7', '帰り遅くなる')])).status, 200)
+  assert.equal(calls.filter((call) => call.url === '/v2/bot/message/push').length, 0)
+  const confirm = calls.filter((call) => call.url === '/v2/bot/message/reply').at(-1)!
+  assert.match(
+    (confirm.body.messages as Record<string, unknown>[])[0].text as string,
+    /オフになっている/,
+  )
+})
+
+function morningOutbound(calls: LineCall[], overrides: Record<string, () => Response> = {}) {
+  const line = lineOutbound(calls, overrides)
+  return async (request: Request) => {
+    if (new URL(request.url).hostname === 'api.open-meteo.com') {
+      return Response.json({
+        daily: {
+          weather_code: [1],
+          temperature_2m_max: [14.6],
+          temperature_2m_min: [3.2],
+          precipitation_probability_max: [10],
+        },
+      })
+    }
+    return line(request)
+  }
+}
+
+test('morning notice sends schedule, weather, garbage day, and shopping count once', async (t) => {
+  const calls: LineCall[] = []
+  const worker = await startConfiguredWorker(morningOutbound(calls), {
+    ...secrets, LINE_PROACTIVE_GROUP: '1',
+  })
+  t.after(() => worker.close())
+  const group = { type: 'group', groupId: 'G1', userId: 'U1' }
+  assert.equal((await postLine(worker.url, [textEvent('M1', '予定：今日 テスト予定', group)])).status, 200)
+  assert.equal((await postLine(worker.url, [textEvent('M2', '牛乳買って', group)])).status, 200)
+  const weekdayShort = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Tokyo', weekday: 'short',
+  }).format(new Date())
+  const weekday = ['日', '月', '火', '水', '木', '金', '土'][
+    ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(weekdayShort)
+  ]
+  assert.equal(
+    (await postLine(worker.url, [textEvent('M3', `/garbage ${weekday} 燃えるゴミ`)])).status, 200,
+  )
+  const cron = '/cdn-cgi/local/scheduled?cron=30+22+*+*+*'
+  assert.equal((await fetch(new URL(cron, worker.url))).status, 200)
+  const pushes = calls.filter((call) => call.url === '/v2/bot/message/push')
+  assert.equal(pushes.length, 1)
+  assert.equal(pushes[0].body.to, 'G1')
+  const text = (pushes[0].body.messages as Record<string, unknown>[])[0].text as string
+  assert.match(text, /おはようございます/)
+  assert.match(text, /天気：晴れ時々くもり 最高15℃\/最低3℃ 降水確率10%/)
+  assert.match(text, /・テスト予定/)
+  assert.match(text, /今日は燃えるゴミの日です/)
+  assert.match(text, /買い物リスト：未購入 1件/)
+  // A second trigger the same day sends nothing more.
+  assert.equal((await fetch(new URL(cron, worker.url))).status, 200)
+  assert.equal(calls.filter((call) => call.url === '/v2/bot/message/push').length, 1)
+})
+
+test('morning notice respects the group toggle and the push cap', async (t) => {
+  const cron = '/cdn-cgi/local/scheduled?cron=30+22+*+*+*'
+  const offCalls: LineCall[] = []
+  const off = await startConfiguredWorker(morningOutbound(offCalls), secrets)
+  t.after(() => off.close())
+  assert.equal((await fetch(new URL(cron, off.url))).status, 200)
+  assert.equal(offCalls.filter((call) => call.url === '/v2/bot/message/push').length, 0)
+
+  const capCalls: LineCall[] = []
+  const capped = await startConfiguredWorker(
+    morningOutbound(capCalls, {
+      '/v2/bot/message/quota/consumption': () => Response.json({ totalUsage: 179 }),
+    }),
+    { ...secrets, LINE_PROACTIVE_GROUP: '1' },
+  )
+  t.after(() => capped.close())
+  assert.equal((await fetch(new URL(cron, capped.url))).status, 200)
+  assert.equal(capCalls.filter((call) => call.url === '/v2/bot/message/push').length, 0)
 })
 
 async function fixtureDeliveryId(

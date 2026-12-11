@@ -26,6 +26,12 @@ import {
   lineOwnerId,
   shoppingListPostbackData,
 } from './providers/line.ts'
+import {
+  isFamilyRelayStart,
+  jstDateString,
+  parseFamilyChatAdd,
+  type FamilyChatAdd,
+} from './line-family-chat.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
@@ -418,6 +424,7 @@ export class Inbox extends DurableObject<MuseBindings> {
       | {
           source?: { type?: string; userId?: string; groupId?: string }
           timestamp?: number
+          senderName?: string
           message?: { type?: string; text?: string }
           postback?: { data?: string }
         }
@@ -453,6 +460,31 @@ export class Inbox extends DurableObject<MuseBindings> {
           this.lineGroupAllowed(lineEvent.source.groupId)))
     ) {
       return this.handleShoppingListRequest(event)
+    }
+    // Family-app chat adds, the 「家族へ連絡」 relay, and its start
+    // button: answered by the Worker directly, never forwarded to
+    // Muse. Same allowlist re-check as the shopping-list display.
+    // A pending relay wins over the add patterns so the relayed text
+    // goes out verbatim.
+    if (
+      lineEvent &&
+      lineEvent.message?.type === 'text' &&
+      lineEvent.source?.userId &&
+      this.liffUserAllowed(lineEvent.source.userId).allowed &&
+      (lineEvent.source.type === 'user' ||
+        (lineEvent.source.type === 'group' &&
+          !!lineEvent.source.groupId &&
+          this.lineGroupAllowed(lineEvent.source.groupId)))
+    ) {
+      const userId = lineEvent.source.userId
+      if (lineEvent.source.type === 'user' && isFamilyRelayStart(lineEvent.message.text)) {
+        return this.handleFamilyRelayStart(event, userId)
+      }
+      if (lineEvent.source.type === 'user' && this.queue.lineRelayActive(userId)) {
+        return this.handleFamilyRelayMessage(event, lineEvent)
+      }
+      const add = parseFamilyChatAdd(lineEvent.message.text)
+      if (add) return this.handleFamilyChatAdd(event, lineEvent, add)
     }
     if (lineEvent) {
       const scope =
@@ -536,25 +568,158 @@ export class Inbox extends DurableObject<MuseBindings> {
     }
     const liffId = validLiffId(this.env.LIFF_ID)
     if (liffId) lines.push(`追加やチェックはこちら: https://liff.line.me/${liffId}`)
+    await this.replyLineText(event, lines.join('\n'))
+    return receipt
+  }
+
+  // Free Reply API answer for Worker-handled LINE interactions
+  // (commands, shopping-list display, family-app chat adds, relay).
+  // Best-effort and never consumes push quota.
+  private async replyLineText(
+    event: HookEvent,
+    text: string,
+    quickReplies?: LineQuickReply[],
+  ) {
     const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
-    if (token && event.lineReplyToken) {
-      try {
-        await fetch('https://api.line.me/v2/bot/message/reply', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            replyToken: event.lineReplyToken,
-            messages: textMessages(lines.join('\n')),
-          }),
-          signal: AbortSignal.timeout(5000),
-        })
-      } catch {
-        // Best-effort like command replies; the list stays in the app.
-      }
+    if (!token || !event.lineReplyToken) return
+    try {
+      await fetch('https://api.line.me/v2/bot/message/reply', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          replyToken: event.lineReplyToken,
+          messages: textMessages(text, quickReplies),
+        }),
+        signal: AbortSignal.timeout(5000),
+      })
+    } catch {
+      // Best-effort; the data stays in the family app either way.
     }
+  }
+
+  // Display name for chat-added entries: the group's sender name when
+  // the provider fetched it, else the stored dynamic name, else a
+  // best-effort profile lookup.
+  private async lineDisplayName(
+    userId: string,
+    lineEvent: {
+      source?: { type?: string; groupId?: string }
+      senderName?: string
+    },
+  ): Promise<string | null> {
+    if (lineEvent.senderName) return lineEvent.senderName
+    const stored = this.liffUserAllowed(userId).displayName
+    if (stored) return stored
+    const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
+    if (!token) return null
+    const url =
+      lineEvent.source?.type === 'group' && lineEvent.source.groupId
+        ? `https://api.line.me/v2/bot/group/${encodeURIComponent(lineEvent.source.groupId)}/member/${encodeURIComponent(userId)}`
+        : `https://api.line.me/v2/bot/profile/${encodeURIComponent(userId)}`
+    try {
+      const response = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(5000),
+      })
+      if (response.ok) {
+        const profile = (await response.json()) as { displayName?: string }
+        if (profile.displayName) return profile.displayName
+      }
+    } catch {
+      // Names are best-effort.
+    }
+    return null
+  }
+
+  // 「牛乳買って」「メモ：…」「予定：12/25 …」 from the talk: write to
+  // the family app data and confirm through the free Reply API.
+  private async handleFamilyChatAdd(
+    event: HookEvent,
+    lineEvent: {
+      source?: { type?: string; userId?: string; groupId?: string }
+      senderName?: string
+    },
+    add: FamilyChatAdd,
+  ) {
+    const receipt = { id: crypto.randomUUID(), state: 'sent', duplicate: false } as const
+    if (!this.queue.claimLineCommand(event.key)) return receipt
+    const userId = lineEvent.source!.userId!
+    const name = await this.lineDisplayName(userId, lineEvent)
+    let reply: string
+    if (add.kind === 'shopping') {
+      const added: string[] = []
+      for (const item of add.items) {
+        if (this.addShoppingItem(item, userId, name)) added.push(item)
+      }
+      reply = added.length
+        ? `買い物リストに追加しました：${added.join('、')}`
+        : '買い物リストがいっぱいで追加できませんでした。'
+    } else if (add.kind === 'memo') {
+      reply = this.addFamilyMemo(add.text, userId, name)
+        ? '家族メモに投稿しました。'
+        : '家族メモがいっぱいで投稿できませんでした。'
+    } else {
+      const [, month, day] = add.date.split('-').map(Number)
+      reply = this.addFamilyEvent(add.date, add.title, null, userId, name)
+        ? `予定を登録しました：${month}/${day} ${add.title}`
+        : '予定がいっぱいで登録できませんでした。'
+    }
+    await this.replyLineText(event, reply)
+    return receipt
+  }
+
+  // Relay state lookup for the LINE provider (loading-animation skip).
+  lineRelayActive(userId: string): boolean {
+    return this.queue.lineRelayActive(userId)
+  }
+
+  // Rich-menu 「家族へ連絡」: ask for the message, relay the next one.
+  private async handleFamilyRelayStart(event: HookEvent, userId: string) {
+    const receipt = { id: crypto.randomUUID(), state: 'sent', duplicate: false } as const
+    if (!this.queue.claimLineCommand(event.key)) return receipt
+    this.queue.setLineRelay(userId, Date.now() + 10 * 60_000)
+    await this.replyLineText(
+      event,
+      '家族グループに伝える内容を送ってね（10分以内）。やめるときは「やめる」と送ってね。',
+      ['やめる'],
+    )
+    return receipt
+  }
+
+  private async handleFamilyRelayMessage(
+    event: HookEvent,
+    lineEvent: {
+      source?: { type?: string; userId?: string; groupId?: string }
+      senderName?: string
+      message?: { type?: string; text?: string }
+    },
+  ) {
+    const receipt = { id: crypto.randomUUID(), state: 'sent', duplicate: false } as const
+    if (!this.queue.claimLineCommand(event.key)) return receipt
+    const userId = lineEvent.source!.userId!
+    this.queue.clearLineRelay(userId)
+    const text = (lineEvent.message?.text ?? '').trim()
+    if (!text || text === 'やめる') {
+      await this.replyLineText(event, '伝言をやめました。')
+      return receipt
+    }
+    const name = (await this.lineDisplayName(userId, lineEvent)) ?? '家族'
+    const outcome = await this.sendLineProactive(
+      crypto.randomUUID(),
+      'group',
+      textMessages(`【伝言】${name}さんから\n${text}`),
+    )
+    await this.replyLineText(
+      event,
+      outcome.state === 'sent'
+        ? '家族グループに伝えました。'
+        : outcome.state === 'disabled'
+          ? '今は家族グループへの送信がオフになっているので、伝えられませんでした。'
+          : '家族グループに伝えられませんでした。少し待ってからもう一度試してね。',
+    )
     return receipt
   }
 
@@ -619,7 +784,11 @@ export class Inbox extends DurableObject<MuseBindings> {
         '/pending-users … 承認待ちの家族メンバー一覧',
         '/approve-user <番号> … 家族メンバーを承認（リッチメニューも付与）',
         '/disallow-user <番号> … 承認済みメンバーを停止',
+        '/garbage … ゴミの日設定の一覧',
+        '/garbage 月,木 燃えるゴミ … ゴミの日を設定（朝の通知に入ります）',
+        '/garbage 削除 燃えるゴミ … 設定を削除',
         '「買い物リスト」または /list … 買い物リストの中身を表示（家族も使えます）',
+        '「牛乳買って」「メモ：…」「予定：12/25 …」… 家族アプリへ追加（家族も使えます）',
       ].join('\n')
     } else if (command === '/allow-group' || command === '/disallow-group') {
       if (!inGroup) {
@@ -738,8 +907,48 @@ export class Inbox extends DurableObject<MuseBindings> {
           reply = `${target.displayName ?? `…${target.userId.slice(-6)}`} を停止しました。`
         }
       }
+    } else if (command === '/garbage') {
+      const weekdayNames = ['日', '月', '火', '水', '木', '金', '土']
+      const list = () => {
+        const rows = this.queue.listGarbageDays()
+        if (!rows.length) {
+          return 'ゴミの日はまだ設定されていません。/garbage 月,木 燃えるゴミ のように設定してください。'
+        }
+        const byLabel = new Map<string, number[]>()
+        for (const row of rows) {
+          byLabel.set(row.label, [...(byLabel.get(row.label) ?? []), row.weekday])
+        }
+        return [
+          'ゴミの日設定',
+          ...[...byLabel.entries()].map(
+            ([label, days]) =>
+              `・${label}：${days.sort((a, b) => a - b).map((day) => `${weekdayNames[day]}曜`).join('・')}`,
+          ),
+        ].join('\n')
+      }
+      if (args.length === 0) {
+        reply = list()
+      } else if ((args[0] === '削除' || args[0] === 'delete') && args.length >= 2) {
+        const label = args.slice(1).join(' ')
+        reply = this.queue.deleteGarbageDays(label)
+          ? `「${label}」の設定を削除しました。`
+          : `「${label}」の設定はありません。`
+      } else if (args.length >= 2) {
+        const days = [...new Set(
+          args[0].split(/[,、・]/).map((part) => weekdayNames.indexOf(part.trim().replace(/曜(日)?$/, ''))),
+        )]
+        const label = args.slice(1).join(' ')
+        if (days.some((day) => day < 0) || !label || label.length > 30) {
+          reply = '使い方: /garbage 月,木 燃えるゴミ（曜日は日〜土）'
+        } else {
+          this.queue.setGarbageDays(label, days)
+          reply = `設定しました：${label}は${days.sort((a, b) => a - b).map((day) => `${weekdayNames[day]}曜`).join('・')}。朝の通知に入ります。`
+        }
+      } else {
+        reply = '使い方: /garbage 月,木 燃えるゴミ、/garbage で一覧、/garbage 削除 燃えるゴミ'
+      }
     } else {
-      reply = '使い方: /help、/allow-group、/disallow-group、/chat、/pending-users、/approve-user、/disallow-user'
+      reply = '使い方: /help、/allow-group、/disallow-group、/chat、/pending-users、/approve-user、/disallow-user、/garbage'
     }
     const token = this.env.LINE_CHANNEL_ACCESS_TOKEN
     if (token && event.lineReplyToken) {
@@ -1158,6 +1367,89 @@ export class Inbox extends DurableObject<MuseBindings> {
     return this.sendLineProactive(
       sendId, destination, imageMessages(imageUrl, previewUrl, quickReplies),
     )
+  }
+
+  // Morning notice to the family group (Cron Trigger, 7:30 JST):
+  // today's family schedule, Kasukabe weather (Open-Meteo, no key),
+  // garbage day, and the unchecked shopping count. Rides the same
+  // proactive discipline as every other group send — toggle
+  // fail-closed, shared 180/month cap charged per recipient (a group
+  // of 4 costs 4/day, about 120/month) — and runs at most once a day.
+  async sendLineMorningNotice(now: Date = new Date()) {
+    if (this.env.LINE_PROACTIVE_GROUP !== '1') return { state: 'disabled' } as const
+    const today = jstDateString(now)
+    if (!this.queue.claimLineCommand(`morning:${today}`)) {
+      return { state: 'duplicate' } as const
+    }
+    const [, month, day] = today.split('-').map(Number)
+    const weekday = new Date(`${today}T00:00:00Z`).getUTCDay()
+    const weekdayNames = ['日', '月', '火', '水', '木', '金', '土']
+    const lines = [`おはようございます（${month}/${day} ${weekdayNames[weekday]}曜）`]
+    const weather = await this.fetchMorningWeather()
+    if (weather) lines.push(weather)
+    const events = this.queue.listFamilyEvents().filter((event) => event.date === today)
+    if (events.length) {
+      lines.push('今日の予定')
+      for (const event of events) {
+        lines.push(event.authorName ? `・${event.title}（${event.authorName}）` : `・${event.title}`)
+      }
+    } else {
+      lines.push('今日の予定はありません')
+    }
+    const garbage = this.queue
+      .listGarbageDays()
+      .filter((row) => row.weekday === weekday)
+      .map((row) => row.label)
+    for (const label of garbage) lines.push(`今日は${label}の日です`)
+    const unchecked = this.queue.listShoppingItems().filter((item) => !item.checked).length
+    if (unchecked) lines.push(`買い物リスト：未購入 ${unchecked}件`)
+    return this.sendLineProactive(
+      crypto.randomUUID(), 'group', textMessages(lines.join('\n')),
+    )
+  }
+
+  // Open-Meteo daily forecast for Kasukabe (35.98, 139.75). Any
+  // failure just drops the weather line; the notice still goes out.
+  private async fetchMorningWeather(): Promise<string | undefined> {
+    try {
+      const response = await fetch(
+        'https://api.open-meteo.com/v1/forecast?latitude=35.98&longitude=139.75' +
+          '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max' +
+          '&timezone=Asia%2FTokyo&forecast_days=1',
+        { signal: AbortSignal.timeout(5000) },
+      )
+      if (!response.ok) return undefined
+      const body = (await response.json()) as {
+        daily?: {
+          weather_code?: number[]
+          temperature_2m_max?: number[]
+          temperature_2m_min?: number[]
+          precipitation_probability_max?: (number | null)[]
+        }
+      }
+      const daily = body.daily
+      const code = daily?.weather_code?.[0]
+      const max = daily?.temperature_2m_max?.[0]
+      const min = daily?.temperature_2m_min?.[0]
+      if (typeof code !== 'number' || typeof max !== 'number' || typeof min !== 'number') {
+        return undefined
+      }
+      const label =
+        code === 0 ? '晴れ'
+        : code <= 2 ? '晴れ時々くもり'
+        : code === 3 ? 'くもり'
+        : code === 45 || code === 48 ? '霧'
+        : code >= 71 && code <= 77 || code === 85 || code === 86 ? '雪'
+        : code >= 95 ? '雷雨'
+        : '雨'
+      const rain = daily?.precipitation_probability_max?.[0]
+      return (
+        `天気：${label} 最高${Math.round(max)}℃/最低${Math.round(min)}℃` +
+        (typeof rain === 'number' ? ` 降水確率${Math.round(rain)}%` : '')
+      )
+    } catch {
+      return undefined
+    }
   }
 
   // Shared proactive-send discipline: per-destination toggle fail-closed,

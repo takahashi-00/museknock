@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { parseJson, verifyHmac, type ProviderDelivery } from '../provider.ts'
 import type { HookEvent } from '../store.ts'
 import type { WorkerEnv } from '../webhook.ts'
+import { isFamilyRelayStart, parseFamilyChatAdd } from '../line-family-chat.ts'
 
 const webhook = z.object({
   events: z.array(
@@ -77,6 +78,7 @@ const lineCommands = [
   '/pending-users',
   '/approve-user',
   '/disallow-user',
+  '/garbage',
 ]
 
 export function isLineCommand(text: string | undefined): boolean {
@@ -386,6 +388,14 @@ export async function line(
     const shoppingRequest =
       (isPostback && event.postback!.data === shoppingListPostbackData) ||
       (!isPostback && message!.type === 'text' && isShoppingListRequest(message!.text))
+    // Family-app chat adds and the 1:1 relay start are answered by the
+    // Worker itself; in mention-only groups they still react (same as
+    // the shopping-list display).
+    const familyAdd =
+      !isPostback && message!.type === 'text' && parseFamilyChatAdd(message!.text) !== null
+    const relayStart =
+      !isPostback && message!.type === 'text' && source?.type === 'user' &&
+      isFamilyRelayStart(message!.text)
 
     // Auto-approval: a message from a non-allowlisted member of an
     // allowed group approves them immediately (unless the owner
@@ -453,6 +463,7 @@ export async function line(
         forward =
           isPostback ||
           shoppingRequest ||
+          familyAdd ||
           message!.type !== 'text' ||
           !mentionOnly ||
           (message!.mention?.mentionees ?? []).some((mentionee) => mentionee.isSelf === true)
@@ -476,7 +487,20 @@ export async function line(
     let lineImage: HookEvent['lineImage']
     // Shopping-list requests are answered by the Worker itself right
     // away: no loading animation and no sender-name lookup needed.
-    if (source?.type === 'user' && token && !command && !shoppingRequest) {
+    // The same goes for family-app chat adds, the relay start, and a
+    // relayed message (the Worker answers all of them directly).
+    let relayPending = false
+    if (source?.type === 'user' && source.userId && !isPostback && message!.type === 'text') {
+      try {
+        relayPending = await inbox.lineRelayActive(source.userId)
+      } catch {
+        // Cosmetic only; the Inbox re-checks the relay state anyway.
+      }
+    }
+    if (
+      source?.type === 'user' && token && !command && !shoppingRequest &&
+      !familyAdd && !relayStart && !relayPending
+    ) {
       await startLoading(token, source.userId!)
     }
     if (

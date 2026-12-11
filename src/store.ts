@@ -296,6 +296,16 @@ export class DeliveryQueue {
         authorName TEXT,
         createdAt INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS line_garbage_days (
+        weekday INTEGER NOT NULL,
+        label TEXT NOT NULL,
+        updatedAt INTEGER NOT NULL,
+        PRIMARY KEY (weekday, label)
+      );
+      CREATE TABLE IF NOT EXISTS line_relay_state (
+        userId TEXT NOT NULL PRIMARY KEY,
+        expiresAt INTEGER NOT NULL
+      );
     `)
     // Columns added after the first deployment; ignore "already exists".
     for (const column of ['replyToken TEXT', 'sourceType TEXT', 'senderId TEXT', 'quoteToken TEXT']) {
@@ -1144,6 +1154,69 @@ export class DeliveryQueue {
     if (!isOwner && existing.authorId !== requesterId) return 'forbidden'
     this.sql.exec('DELETE FROM line_family_events WHERE id = ?', id)
     return 'deleted'
+  }
+
+  // Garbage-collection days for the morning notice, set by the owner's
+  // /garbage command. Weekday is 0 (Sunday) to 6 (Saturday), JST.
+  // Empty by default: no garbage line in the notice until configured.
+  listGarbageDays(): { weekday: number; label: string }[] {
+    return this.sql
+      .exec<{ weekday: number; label: string }>(
+        'SELECT weekday, label FROM line_garbage_days ORDER BY label, weekday',
+      )
+      .toArray()
+  }
+
+  setGarbageDays(label: string, weekdays: number[]) {
+    this.storage.transactionSync(() => {
+      this.sql.exec('DELETE FROM line_garbage_days WHERE label = ?', label)
+      for (const weekday of weekdays) {
+        this.sql.exec(
+          'INSERT INTO line_garbage_days (weekday, label, updatedAt) VALUES (?, ?, ?)',
+          weekday, label, Date.now(),
+        )
+      }
+    })
+  }
+
+  deleteGarbageDays(label: string): boolean {
+    const existing = this.sql
+      .exec<{ label: string }>(
+        'SELECT label FROM line_garbage_days WHERE label = ? LIMIT 1', label,
+      )
+      .toArray()[0]
+    if (!existing) return false
+    this.sql.exec('DELETE FROM line_garbage_days WHERE label = ?', label)
+    return true
+  }
+
+  // 「家族へ連絡」 relay state: after tapping the rich-menu button in
+  // the 1:1 talk, the sender's next message is relayed to the family
+  // group. One row per user, short-lived.
+  setLineRelay(userId: string, expiresAt: number) {
+    this.sql.exec(
+      `INSERT INTO line_relay_state (userId, expiresAt) VALUES (?, ?)
+       ON CONFLICT(userId) DO UPDATE SET expiresAt = excluded.expiresAt`,
+      userId, expiresAt,
+    )
+  }
+
+  lineRelayActive(userId: string, now: number = Date.now()): boolean {
+    const row = this.sql
+      .exec<{ expiresAt: number }>(
+        'SELECT expiresAt FROM line_relay_state WHERE userId = ?', userId,
+      )
+      .toArray()[0]
+    if (!row) return false
+    if (row.expiresAt <= now) {
+      this.sql.exec('DELETE FROM line_relay_state WHERE userId = ?', userId)
+      return false
+    }
+    return true
+  }
+
+  clearLineRelay(userId: string) {
+    this.sql.exec('DELETE FROM line_relay_state WHERE userId = ?', userId)
   }
 
   // Per-scope side chat routing set by the owner's /chat LINE command.

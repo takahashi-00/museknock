@@ -207,3 +207,46 @@ is `LINE_OWNER_USER_ID`, or the first entry of `LINE_ALLOWED_USER_IDS`.
 - `/pending-users` — family members awaiting approval
 - `/approve-user <番号|all>` — approve (allowlist + rich menu link)
 - `/disallow-user [番号]` — list approved members / stop one
+
+### Chat adds, morning notice, garbage days, family relay
+
+Family members can add to the mini app straight from the talk (1:1 or
+allowed group, allowlisted/auto-approved senders only). The Worker
+intercepts unambiguous patterns before delivery, writes to the same
+DO tables the LIFF app uses, and confirms through the free Reply API;
+nothing is forwarded to Muse:
+
+- 「牛乳買って」「牛乳、卵とパン買ってきて」「買い物リストに洗剤」
+  「トイレットペーパー追加して」 → shopping list (、・と separated)
+- 「メモ：…」「メモして …」 → family memo
+- 「予定：12/25 クリスマス」「予定：明日 病院」
+  「予定：2027-01-01 初詣」 → family schedule (M/D rolls to next
+  year once passed)
+
+Patterns are deliberately strict: sentences like
+「明日買い物行くから牛乳買っておいて」 or 「牛乳買ってくれる？」 do
+not match and forward to Muse as usual. Parsing lives in
+`src/line-family-chat.ts`.
+
+**Morning notice**: a Cron Trigger (`30 22 * * *` UTC = 7:30 JST)
+sends one short message to the family group — today's family
+schedule, Kasukabe weather from Open-Meteo (35.98, 139.75, no API
+key; the line is dropped if the fetch fails), garbage day, and the
+unchecked shopping count. It rides the proactive discipline:
+`LINE_PROACTIVE_GROUP` must be `1`, the shared 180/month cap applies
+charged per recipient (group of 4 = 4/day, about 120/month), and a
+per-date claim keeps it to once a day.
+
+**Garbage days** are owner-configured (empty by default, so no line
+until set): `/garbage 月,木 燃えるゴミ` sets, `/garbage` lists,
+`/garbage 削除 燃えるゴミ` deletes. Stored in DO table
+`line_garbage_days`; the morning notice adds 「今日は◯◯の日です」.
+
+**Family relay**: the rich-menu 「家族へ連絡」 button sends
+「家族へ連絡したい」 in the 1:1 talk; the Worker asks for the
+message (quick reply 「やめる」 to cancel) and relays the sender's
+next message within 10 minutes to the family group as
+「【伝言】◯◯さんから …」, then confirms in the 1:1 talk. The relay
+push respects the group toggle and the shared cap; state is per user
+in DO table `line_relay_state`. A pending relay wins over the
+chat-add patterns, so the relayed text goes out verbatim.
