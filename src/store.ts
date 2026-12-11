@@ -69,6 +69,27 @@ export type ShoppingItem = {
   checkedAt: number | null
 }
 
+// Family memos (連絡・伝言) in the same LIFF mini app.
+export type FamilyMemo = {
+  id: string
+  text: string
+  authorId: string
+  authorName: string | null
+  createdAt: number
+}
+
+// Family schedule entries in the same LIFF mini app. `date` is a
+// local calendar date, YYYY-MM-DD.
+export type FamilyEvent = {
+  id: string
+  date: string
+  title: string
+  note: string | null
+  authorId: string
+  authorName: string | null
+  createdAt: number
+}
+
 const minute = 60_000
 const ingressPerMinute = 10
 const deliveriesPerMinute = 3
@@ -258,6 +279,22 @@ export class DeliveryQueue {
         createdAt INTEGER NOT NULL,
         updatedAt INTEGER NOT NULL,
         checkedAt INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS line_family_memos (
+        id TEXT NOT NULL PRIMARY KEY,
+        text TEXT NOT NULL,
+        authorId TEXT NOT NULL,
+        authorName TEXT,
+        createdAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS line_family_events (
+        id TEXT NOT NULL PRIMARY KEY,
+        date TEXT NOT NULL,
+        title TEXT NOT NULL,
+        note TEXT,
+        authorId TEXT NOT NULL,
+        authorName TEXT,
+        createdAt INTEGER NOT NULL
       );
     `)
     // Columns added after the first deployment; ignore "already exists".
@@ -1001,6 +1038,112 @@ export class DeliveryQueue {
       this.sql.exec('DELETE FROM line_shopping_items WHERE checked = 1')
       return count
     })
+  }
+
+  // Family memos (LIFF mini app), newest first, capped at 200.
+  listFamilyMemos(): FamilyMemo[] {
+    return this.sql
+      .exec<FamilyMemo>(
+        `SELECT id, text, authorId, authorName, createdAt
+         FROM line_family_memos ORDER BY createdAt DESC, id DESC`,
+      )
+      .toArray()
+  }
+
+  addFamilyMemo(
+    id: string,
+    text: string,
+    authorId: string,
+    authorName: string | null,
+  ): FamilyMemo | undefined {
+    return this.storage.transactionSync(() => {
+      const count = this.sql
+        .exec<{ n: number }>('SELECT COUNT(*) AS n FROM line_family_memos')
+        .toArray()[0].n
+      if (count >= 200) return undefined
+      this.sql.exec(
+        `INSERT INTO line_family_memos (id, text, authorId, authorName, createdAt)
+         VALUES (?, ?, ?, ?, ?)`,
+        id, text, authorId, authorName, Date.now(),
+      )
+      return this.sql
+        .exec<FamilyMemo>(
+          `SELECT id, text, authorId, authorName, createdAt
+           FROM line_family_memos WHERE id = ?`,
+          id,
+        )
+        .toArray()[0]
+    })
+  }
+
+  // Only the author or the owner may delete. Returns 'deleted',
+  // 'not_found', or 'forbidden' so the API can answer precisely.
+  deleteFamilyMemo(
+    id: string,
+    requesterId: string,
+    isOwner: boolean,
+  ): 'deleted' | 'not_found' | 'forbidden' {
+    const existing = this.sql
+      .exec<{ authorId: string }>('SELECT authorId FROM line_family_memos WHERE id = ?', id)
+      .toArray()[0]
+    if (!existing) return 'not_found'
+    if (!isOwner && existing.authorId !== requesterId) return 'forbidden'
+    this.sql.exec('DELETE FROM line_family_memos WHERE id = ?', id)
+    return 'deleted'
+  }
+
+  // Family schedule (LIFF mini app), date order, capped at 200. Past
+  // entries are kept; the client renders them dimmed at the bottom.
+  listFamilyEvents(): FamilyEvent[] {
+    return this.sql
+      .exec<FamilyEvent>(
+        `SELECT id, date, title, note, authorId, authorName, createdAt
+         FROM line_family_events ORDER BY date, createdAt, id`,
+      )
+      .toArray()
+  }
+
+  addFamilyEvent(
+    id: string,
+    date: string,
+    title: string,
+    note: string | null,
+    authorId: string,
+    authorName: string | null,
+  ): FamilyEvent | undefined {
+    return this.storage.transactionSync(() => {
+      const count = this.sql
+        .exec<{ n: number }>('SELECT COUNT(*) AS n FROM line_family_events')
+        .toArray()[0].n
+      if (count >= 200) return undefined
+      this.sql.exec(
+        `INSERT INTO line_family_events
+           (id, date, title, note, authorId, authorName, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        id, date, title, note, authorId, authorName, Date.now(),
+      )
+      return this.sql
+        .exec<FamilyEvent>(
+          `SELECT id, date, title, note, authorId, authorName, createdAt
+           FROM line_family_events WHERE id = ?`,
+          id,
+        )
+        .toArray()[0]
+    })
+  }
+
+  deleteFamilyEvent(
+    id: string,
+    requesterId: string,
+    isOwner: boolean,
+  ): 'deleted' | 'not_found' | 'forbidden' {
+    const existing = this.sql
+      .exec<{ authorId: string }>('SELECT authorId FROM line_family_events WHERE id = ?', id)
+      .toArray()[0]
+    if (!existing) return 'not_found'
+    if (!isOwner && existing.authorId !== requesterId) return 'forbidden'
+    this.sql.exec('DELETE FROM line_family_events WHERE id = ?', id)
+    return 'deleted'
   }
 
   // Per-scope side chat routing set by the owner's /chat LINE command.

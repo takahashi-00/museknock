@@ -125,21 +125,38 @@ user to the owner (on setup) and to approved family members (on
 setup). `/disallow-user` unlinks.
 Superseded menus with the same name are deleted after re-linking.
 
-## LIFF mini app: family shopping list
+## LIFF mini app: Muse 家族アプリ (family app)
 
-`GET /liff/` serves a single-page LIFF app (家族買い物リスト): list,
-add, check off, delete, and clear-checked, on one shared list stored
-in the Durable Object (`line_shopping_items`, max 500 items). The
-endpoint URL registered in the LINE console is
-`https://museknock.yusaku07240.workers.dev/liff/`.
+`GET /liff/` serves a single-page LIFF app with a bottom tab bar;
+family features are added as tabs in this one app (no new LIFF apps).
+The endpoint URL registered in the LINE console is
+`https://museknock.yusaku07240.workers.dev/liff/`. The design follows
+the rich-menu artwork: cream background, pastel cards (pink / mint /
+blue), rounded chunky buttons with a slight 3D shadow, inline SVG
+icons, sticky add forms, and large tap targets. Tabs:
 
-Auth: the client sends the LIFF ID token as a Bearer token to
-`/liff/api/items` (GET/POST, `PATCH`/`DELETE /liff/api/items/:id`,
-`POST /liff/api/items/clear-checked`). The Worker verifies it via
-`POST https://api.line.me/oauth2/v2.1/verify` with
+- **買い物リスト** (pink): list, add, check off, delete, and
+  clear-checked, on one shared list stored in the Durable Object
+  (`line_shopping_items`, max 500 items).
+- **家族メモ** (mint): family contact/伝言 memos (`line_family_memos`,
+  max 200, text up to 500 chars), newest first with author name and
+  time. Only the author or the owner can delete a memo.
+- **家族の予定** (blue): family schedule (`line_family_events`, max
+  200): date + title (up to 100 chars) + optional note (up to 500
+  chars) + author. Upcoming entries first in date order, past entries
+  dimmed at the bottom. Only the author or the owner can delete.
+
+Auth: the client sends the LIFF ID token as a Bearer token to the API
+(`/liff/api/items` GET/POST, `PATCH`/`DELETE /liff/api/items/:id`,
+`POST /liff/api/items/clear-checked`; `/liff/api/memos` and
+`/liff/api/events` GET/POST, `DELETE .../:id`). The Worker verifies it
+via `POST https://api.line.me/oauth2/v2.1/verify` with
 `client_id = LIFF_CHANNEL_ID`, then applies the same allowlist as
-inbound messages (owner + approved family members; dynamic row
-decides, env list otherwise). Everyone else gets 403.
+inbound messages (owner + approved/auto-approved family members;
+dynamic row decides, env list otherwise). Everyone else gets 403.
+Deleting someone else's memo/event returns 403; a missing one 404.
+GET responses include `user: { userId, displayName, isOwner }` so the
+client only shows delete buttons where they will work.
 
 Configuration (plain vars in `wrangler.jsonc`, not secrets):
 

@@ -1382,18 +1382,23 @@ export class Inbox extends DurableObject<MuseBindings> {
   // only. A dynamic allowlist row decides; without one, the
   // LINE_ALLOWED_USER_IDS environment list applies (same rule as
   // inbound LINE messages). Fail-closed for everyone else.
-  liffUserAllowed(userId: string): { allowed: boolean; displayName: string | null } {
+  liffUserAllowed(userId: string): {
+    allowed: boolean
+    displayName: string | null
+    isOwner: boolean
+  } {
     const dynamic = this.queue.listLineDynamicUsers().find((user) => user.userId === userId)
     if (userId === lineOwnerId(this.env)) {
-      return { allowed: true, displayName: dynamic?.displayName ?? null }
+      return { allowed: true, displayName: dynamic?.displayName ?? null, isOwner: true }
     }
-    if (dynamic) return { allowed: dynamic.allowed === 1, displayName: dynamic.displayName }
+    if (dynamic)
+      return { allowed: dynamic.allowed === 1, displayName: dynamic.displayName, isOwner: false }
     const envAllowed = (this.env.LINE_ALLOWED_USER_IDS ?? '')
       .split(',')
       .map((id) => id.trim())
       .filter(Boolean)
       .includes(userId)
-    return { allowed: envAllowed, displayName: null }
+    return { allowed: envAllowed, displayName: null, isOwner: false }
   }
 
   listShoppingItems() {
@@ -1414,6 +1419,36 @@ export class Inbox extends DurableObject<MuseBindings> {
 
   clearCheckedShoppingItems() {
     return this.queue.clearCheckedShoppingItems()
+  }
+
+  listFamilyMemos() {
+    return this.queue.listFamilyMemos()
+  }
+
+  addFamilyMemo(text: string, authorId: string, authorName: string | null) {
+    return this.queue.addFamilyMemo(crypto.randomUUID(), text, authorId, authorName)
+  }
+
+  deleteFamilyMemo(id: string, requesterId: string, isOwner: boolean) {
+    return this.queue.deleteFamilyMemo(id, requesterId, isOwner)
+  }
+
+  listFamilyEvents() {
+    return this.queue.listFamilyEvents()
+  }
+
+  addFamilyEvent(
+    date: string,
+    title: string,
+    note: string | null,
+    authorId: string,
+    authorName: string | null,
+  ) {
+    return this.queue.addFamilyEvent(crypto.randomUUID(), date, title, note, authorId, authorName)
+  }
+
+  deleteFamilyEvent(id: string, requesterId: string, isOwner: boolean) {
+    return this.queue.deleteFamilyEvent(id, requesterId, isOwner)
   }
 
   breakerStatus() {
